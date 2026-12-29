@@ -1,7 +1,9 @@
 #include "Renderer_if.h"
 #include "spg.h"
+#include "rend/CustomTexture.h"
 #include "rend/texconv.h"
 #include "rend/transform_matrix.h"
+#include "pvr_mem.h"
 #include "cfg/option.h"
 #include "emulator.h"
 #include "serialize.h"
@@ -12,6 +14,7 @@
 #include "profiler/fc_profiler.h"
 #include "network/ggpo.h"
 
+#include <cassert>
 #include <mutex>
 #include <deque>
 
@@ -30,9 +33,6 @@ static cResetEvent vramRollback;
 
 // direct framebuffer write detection
 static bool render_called = false;
-u32 fb_watch_addr_start;
-u32 fb_watch_addr_end;
-bool fb_dirty;
 
 static bool pend_rend;
 static bool rendererEnabled = true;
@@ -203,6 +203,7 @@ private:
 		TA_context *taContext = DequeueRender();
 		if (taContext == nullptr)
 			return;
+		renderer->processGpuCleanupOperations();
 
 		// tile clipping is used to calculate framebuffer size in RTT below
 		setTileClipping(taContext->rend);
@@ -256,6 +257,7 @@ private:
 	void renderFramebuffer(const FramebufferInfo& config)
 	{
 		FC_PROFILE_SCOPE;
+		renderer->processGpuCleanupOperations();
 
 #ifdef LIBRETRO
 		int w, h;
@@ -428,6 +430,8 @@ Renderer* rend_OITVulkan();
 Renderer* rend_DirectX9();
 Renderer* rend_DirectX11();
 Renderer* rend_OITDirectX11();
+Renderer* rend_Metal();
+Renderer* rend_OITMetal();
 
 static void rend_create_renderer()
 {
@@ -468,6 +472,14 @@ static void rend_create_renderer()
 		renderer = rend_OITDirectX11();
 		break;
 #endif
+#ifdef USE_METAL
+	case RenderType::Metal:
+		renderer = rend_Metal();
+		break;
+	case RenderType::Metal_OIT:
+		renderer = rend_OITMetal();
+		break;
+#endif
 	}
 #endif
 }
@@ -500,15 +512,67 @@ void rend_term_renderer()
 
 	if (renderer != nullptr)
 	{
+		custom_texture.invalidateGpuPreloads();
 		renderer->Term();
 		delete renderer;
 		renderer = nullptr;
 	}
 }
 
-void rend_reset()
+void rend_process_custom_texture_preloads()
 {
-	FinishRender(DequeueRender());
+	if (renderer != nullptr)
+	{
+		renderer->processGpuCleanupOperations();
+		renderer->processCustomTexturePreloads();
+	}
+}
+
+bool rend_supports_gpu_texture_preload()
+{
+	return renderer != nullptr && renderer->supportsGpuTexturePreload();
+}
+
+std::shared_ptr<GpuPreloadedTexture> Renderer::findGpuPreloadedTexture(
+		u32 currentHash, u32 oldVqHash, u32 oldHash) const
+{
+	const auto find = [this](u32 hash) -> std::shared_ptr<GpuPreloadedTexture> {
+		const auto found = gpuPreloadedTextures.find(hash);
+		return found == gpuPreloadedTextures.end() ? nullptr : found->second;
+	};
+	if (auto texture = find(currentHash))
+		return texture;
+	if (oldVqHash != 0)
+		if (auto texture = find(oldVqHash))
+			return texture;
+	if (oldHash != 0)
+		return find(oldHash);
+	return nullptr;
+}
+
+void Renderer::addGpuPreloadedTexture(u32 hash, std::shared_ptr<GpuPreloadedTexture> texture)
+{
+	assert(texture);
+	gpuPreloadedTextures.emplace(hash, std::move(texture));
+}
+
+void Renderer::clearGpuPreloadedTextures()
+{
+	gpuPreloadedTextures.clear();
+}
+
+void Renderer::processGpuCleanupOperations()
+{
+	if (custom_texture.consumeGpuCleanupOperations())
+	{
+		clearTextureCache();
+		clearGpuPreloadedTextures();
+		resetTextureCache = false;
+	}
+}
+
+void rend_init()
+{
 	render_called = false;
 	pend_rend = false;
 	FrameCount = 1;
@@ -518,6 +582,9 @@ void rend_reset()
 	fbAddrHistory[0] = 1;
 	fbAddrHistory[1] = 1;
 	swapIntervalDetector.reset();
+	presented = false;
+	renderEnd.Reset();
+	rend_disable_rollback();
 }
 
 void rend_start_render()
@@ -624,7 +691,7 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 void rend_vblank()
 {
 	if (config::EmulateFramebuffer
-			|| (!render_called && fb_dirty && FB_R_CTRL.fb_enable))
+			|| (!render_called && FB_R_CTRL.fb_enable && FramebufferWatcher::Instance().isDirty()))
 	{
 		if (rend_is_enabled())
 		{
@@ -635,22 +702,14 @@ void rend_vblank()
 			if (!config::EmulateFramebuffer)
 				DEBUG_LOG(PVR, "Direct framebuffer write detected");
 		}
-		fb_dirty = false;
 	}
+
 	render_called = false;
-	check_framebuffer_write();
 	emu.vblank();
 	swapIntervalDetector.vblank();
 	if (config::VblankPacing && config::ThreadedRendering)
 		// Only one can be queued, so the emu thread waits here for the frontend
 		pvrQueue.enqueue(PvrMessageQueue::VBlank);
-}
-
-void check_framebuffer_write()
-{
-	u32 fb_size = (FB_R_SIZE.fb_y_size + 1) * (FB_R_SIZE.fb_x_size + FB_R_SIZE.fb_modulus) * 4;
-	fb_watch_addr_start = (SPG_CONTROL.interlace ? FB_R_SOF2 : FB_R_SOF1) & VRAM_MASK;
-	fb_watch_addr_end = fb_watch_addr_start + fb_size;
 }
 
 void rend_cancel_emu_wait()
@@ -709,20 +768,13 @@ void rend_serialize(Serializer& ser)
 {
 	ser << fb_w_cur;
 	ser << render_called;
-	ser << fb_dirty;
-	ser << fb_watch_addr_start;
-	ser << fb_watch_addr_end;
+	FramebufferWatcher::Instance().serialize(ser);
 }
 void rend_deserialize(Deserializer& deser)
 {
 	deser >> fb_w_cur;
-	if (deser.version() >= Deserializer::V20)
-	{
-		deser >> render_called;
-		deser >> fb_dirty;
-		deser >> fb_watch_addr_start;
-		deser >> fb_watch_addr_end;
-	}
+	deser >> render_called;
+	FramebufferWatcher::Instance().deserialize(deser);
 	pend_rend = false;
 	fbAddrHistory[0] = 1;
 	fbAddrHistory[1] = 1;

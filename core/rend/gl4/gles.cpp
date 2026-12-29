@@ -33,7 +33,7 @@
 //Fragment and vertex shaders code
 
 const char* ShaderHeader = R"(
-layout(r32ui, binding = 4) uniform coherent restrict highp uimage2D abufferPointerImg;
+layout(r32ui, binding = 0) uniform coherent restrict highp uimage2D abufferPointerImg;
 
 layout(binding = 0, offset = 0) uniform atomic_uint buffer_index;
 )"
@@ -84,20 +84,16 @@ flat out uint vtx_index;
 void main()
 {
 	vec4 vpos = ndcMat * in_pos;
-	#if DIV_POS_Z == 1
-		vpos /= vpos.z;
-		vpos.z = vpos.w;
-	#endif
 	vtx_base = in_base;
 	vtx_offs = in_offs;
-	vtx_uv = vec3(in_uv, vpos.z);
+	vtx_uv = vec3(in_uv * vpos.z, vpos.z);
 	#if pp_TwoVolumes == 1
 		vtx_base1 = in_base1;
 		vtx_offs1 = in_offs1;
-		vtx_uv1 = in_uv1;
+		vtx_uv1 = in_uv1 * vpos.z;
 	#endif
 	vtx_index = uint(pp_Number) + uint(gl_VertexID);
-	#if pp_Gouraud == 1 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1
 		vtx_base *= vpos.z;
 		vtx_offs *= vpos.z;
 		#if pp_TwoVolumes == 1
@@ -106,11 +102,22 @@ void main()
 		#endif
 	#endif
 	
-	#if DIV_POS_Z != 1
-		vtx_uv.xy *= vpos.z;
+	#if SCALE_POS == 1
+		highp float s = 1.0 / max(1.0, max(abs(vpos.x), abs(vpos.y)));
+		vpos = vec4(vpos.xy * s, 0.0, s);
+		vtx_uv *= s;
 		#if pp_TwoVolumes == 1
-			vtx_uv1 *= vpos.z;
+			vtx_uv1 *= s;
 		#endif
+		#if pp_Gouraud == 1
+			vtx_base *= s;
+			vtx_offs *= s;
+			#if pp_TwoVolumes == 1
+				vtx_base1 *= s;
+				vtx_offs1 *= s;
+			#endif
+		#endif
+	#else
 		vpos.w = 1.0;
 		vpos.z = 0.0;
 	#endif
@@ -166,6 +173,9 @@ uniform bool ignore_tex_alpha[2];
 uniform int shading_instr[2];
 uniform int fog_control[2];
 #endif
+#if SECACCUM == 1
+uniform sampler2D secAccum;
+#endif
 
 // Input
 INTERPOLATION in vec4 vtx_base;
@@ -180,13 +190,7 @@ flat in uint vtx_index;
 
 float fog_mode2(float w)
 {
-	float z = clamp(
-#if DIV_POS_Z == 1
-					sp_FOG_DENSITY / w
-#else
-					sp_FOG_DENSITY * w
-#endif
-									  , 1.0, 255.9999);
+	float z = clamp(sp_FOG_DENSITY * w, 1.0, 255.9999);
 	float exp = floor(log2(z));
 	float m = z * 16.0 / pow(2.0, exp) - 16.0;
 	float idx = floor(m) + exp * 16.0 + 0.5;
@@ -218,20 +222,14 @@ vec4 getPaletteEntry(float colIdx)
 
 vec4 palettePixel(sampler2D tex, vec3 coords)
 {
-#if DIV_POS_Z == 1
-	return getPaletteEntry(texture(tex, coords.xy).r);
-#else
 	return getPaletteEntry(textureProj(tex, coords).r);
-#endif
 }
 
 #elif pp_Palette == 2
 
 vec4 palettePixelBilinear(sampler2D tex, vec3 coords)
 {
-#if DIV_POS_Z == 0
 	coords.xy /= coords.z;
-#endif
 	vec2 texSize = vec2(textureSize(tex, 0));
 	vec2 pixCoord = coords.xy * texSize - 0.5;			// coordinates of top left pixel
 	vec2 originPixCoord = floor(pixCoord);
@@ -268,9 +266,15 @@ uint getNextPixelIndex()
 
 #endif
 
+#if SCALE_POS == 1
+#define fragDepth (vtx_uv.z * gl_FragCoord.w)
+#else
+#define fragDepth vtx_uv.z
+#endif
+
 void main()
 {
-	setFragDepth(vtx_uv.z);
+	setFragDepth(fragDepth);
 	
 	#if PASS == PASS_OIT
 		// Manual depth testing
@@ -286,6 +290,7 @@ void main()
 			discard;
 	#endif
 	
+#if SECACCUM == 0
 	vec4 color = vtx_base;
 	vec4 offset = vtx_offs;
 	bool area1 = false;
@@ -310,7 +315,7 @@ void main()
 			}
 		#endif
 	#endif
-	#if pp_Gouraud == 1 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1
 		color /= vtx_uv.z;
 		offset /= vtx_uv.z;
 	#endif
@@ -321,26 +326,18 @@ void main()
 	#endif
 	#if pp_FogCtrl==3 || pp_TwoVolumes == 1 // LUT Mode 2
 		IF(cur_fog_control == 3)
-			color = vec4(sp_FOG_COL_RAM.rgb, fog_mode2(vtx_uv.z));
+			color = vec4(sp_FOG_COL_RAM.rgb, fog_mode2(fragDepth));
 	#endif
 	#if pp_Texture==1
 	{
 		vec4 texcol;
 		#if pp_TwoVolumes == 1
 			if (area1)
-				#if DIV_POS_Z == 1
-					texcol = texture(tex1, vtx_uv1);
-				#else
-					texcol = textureProj(tex1, vec3(vtx_uv1.xy, vtx_uv.z));
-				#endif
+				texcol = textureProj(tex1, vec3(vtx_uv1.xy, vtx_uv.z));
 			else
 		#endif
 		#if pp_Palette == 0
-			#if DIV_POS_Z == 1
-				texcol = texture(tex0, vtx_uv.xy);
-			#else
-				texcol = textureProj(tex0, vtx_uv);
-			#endif
+			texcol = textureProj(tex0, vtx_uv);
 		#elif pp_Palette == 1
 			texcol = palettePixel(tex0, vtx_uv);
 		#else
@@ -402,7 +399,7 @@ void main()
 	#if pp_FogCtrl==0 || pp_TwoVolumes == 1 // LUT
 		IF(cur_fog_control == 0)
 		{
-			color.rgb = mix(color.rgb, sp_FOG_COL_RAM.rgb, fog_mode2(vtx_uv.z)); 
+			color.rgb = mix(color.rgb, sp_FOG_COL_RAM.rgb, fog_mode2(fragDepth)); 
 		}
 	#endif
 	#if pp_Offset==1 && pp_BumpMap == 0 && (pp_FogCtrl == 1 || pp_TwoVolumes == 1)  // Per vertex
@@ -422,7 +419,11 @@ void main()
 	#endif
 
 	//color.rgb=vec3(gl_FragCoord.w * sp_FOG_DENSITY / 128.0);
-	
+#else
+	// SECACCUM == 1
+	vec4 color = texture(secAccum, gl_FragCoord.xy / vec2(textureSize(secAccum, 0)));
+#endif
+
 	#if PASS == PASS_COLOR 
 		FragColor = color;
 	#elif PASS == PASS_OIT
@@ -452,18 +453,22 @@ in vec3 vtx_uv;
 
 void main()
 {
+#if SCALE_POS == 1
+	setFragDepth(vtx_uv.z * gl_FragCoord.w);
+#else
 	setFragDepth(vtx_uv.z);
+#endif
 }
 )";
 
 class Vertex4Source : public OpenGl4Source
 {
 public:
-	Vertex4Source(bool gouraud, bool divPosZ, bool twoVolumes) : OpenGl4Source()
+	Vertex4Source(bool gouraud, bool scalePos, bool twoVolumes) : OpenGl4Source()
 	{
 		addConstant("pp_TwoVolumes", twoVolumes);
 		addConstant("pp_Gouraud", gouraud);
-		addConstant("DIV_POS_Z", divPosZ);
+		addConstant("SCALE_POS", scalePos);
 
 		addSource(VertexShaderSource);
 	}
@@ -472,7 +477,7 @@ public:
 class Fragment4ShaderSource : public OpenGl4Source
 {
 public:
-	Fragment4ShaderSource(const gl4PipelineShader* s) : OpenGl4Source()
+	Fragment4ShaderSource(const gl4PipelineShader* s) : OpenGl4Source(s->pass == Pass::OIT)
 	{
 		addConstant("cp_AlphaTest", s->cp_AlphaTest);
 		addConstant("pp_ClipInside", s->pp_InsideClipping);
@@ -489,7 +494,8 @@ public:
 		addConstant("pp_Palette", s->palette);
 		addConstant("NOUVEAU", gl.mesa_nouveau);
 		addConstant("PASS", (int)s->pass);
-		addConstant("DIV_POS_Z", s->divPosZ);
+		addConstant("SCALE_POS", s->scalePos);
+		addConstant("SECACCUM", s->secAccum);
 
 		addSource(ShaderHeader);
 		addSource(gl4PixelPipelineShader);
@@ -509,7 +515,7 @@ bool gl4CompilePipelineShader(gl4PipelineShader* s, const char *fragment_source 
 	if (s->naomi2)
 		vertexSource = N2Vertex4Source(s).generate();
 	else
-		vertexSource = Vertex4Source(s->pp_Gouraud, s->divPosZ, s->pp_TwoVolumes).generate();
+		vertexSource = Vertex4Source(s->pp_Gouraud, s->scalePos, s->pp_TwoVolumes).generate();
 	Fragment4ShaderSource fragmentSource(s);
 
 	s->program = gl_CompileAndLink(vertex_source != nullptr ? vertex_source : vertexSource.c_str(),
@@ -584,10 +590,31 @@ bool gl4CompilePipelineShader(gl4PipelineShader* s, const char *fragment_source 
 	s->palette_index = glGetUniformLocation(s->program, "palette_index");
 	s->ditherDivisor = glGetUniformLocation(s->program, "ditherDivisor");
 
+	gu = glGetUniformLocation(s->program, "secAccum");
+	if (gu != -1)
+		glUniform1i(gu, 7);		// GL_TEXTURE7
+
 	if (s->naomi2)
 		initN2Uniforms(s);
 
 	return glIsProgram(s->program)==GL_TRUE;
+}
+
+void gl4ShaderUniforms_t::Set(gl4PipelineShader* s)
+{
+	if (s->uniformSerialId == serialId)
+		return;
+	s->uniformSerialId = serialId;
+	glUniform1f(s->cp_AlphaTestValue,PT_ALPHA);
+	glUniform1f(s->sp_FOG_DENSITY,fog_den_float);
+	glUniform3fv(s->sp_FOG_COL_RAM, 1, ps_FOG_COL_RAM);
+	glUniform3fv(s->sp_FOG_COL_VERT, 1, ps_FOG_COL_VERT);
+	glUniform1f(s->shade_scale_factor, FPU_SHAD_SCALE.scale_factor / 256.f);
+
+	glUniform4fv(s->fog_clamp_min, 1, fog_clamp_min);
+	glUniform4fv(s->fog_clamp_max, 1, fog_clamp_max);
+	glUniformMatrix4fv(s->ndcMat, 1, GL_FALSE, &ndcMat[0][0]);
+	resetN2UniformCache(s);
 }
 
 static void gl4_delete_shaders()
@@ -627,22 +654,26 @@ static void gl4_term()
 	glBindSampler(0, 0);
 }
 
-static void create_modvol_shader()
+void gl4CreateModVolShader()
 {
-	if (gl4.modvol_shader.program != 0)
+	auto& shader = gl4.modvol_shader;
+	glUpdateModVolScale(shader);
+	if (shader.program != 0)
 		return;
-	Vertex4Source vertexShader(false, config::NativeDepthInterpolation, false);
+	Vertex4Source vertexShader(false, shader.scalePos, false);
 	OpenGl4Source fragmentShader;
-	fragmentShader.addConstant("DIV_POS_Z", config::NativeDepthInterpolation)
+	fragmentShader.addConstant("SCALE_POS", shader.scalePos)
 		.addSource(ShaderHeader)
 		.addSource(ModifierVolumeShader);
 
-	gl4.modvol_shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
-	gl4.modvol_shader.ndcMat = glGetUniformLocation(gl4.modvol_shader.program, "ndcMat");
+	shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
+	shader.ndcMat = glGetUniformLocation(shader.program, "ndcMat");
 
+	if (gl4.n2ModVolShader.program != 0)
+		return;
 	N2Vertex4Source n2VertexShader;
 	n2VertexShader.setConstant("MODIFIER_VOLUME", true);
-	fragmentShader.setConstant("DIV_POS_Z", false);
+	fragmentShader.setConstant("SCALE_POS", false);
 	gl4.n2ModVolShader.program = gl_CompileAndLink(n2VertexShader.generate().c_str(), fragmentShader.generate().c_str());
 	gl4.n2ModVolShader.ndcMat = glGetUniformLocation(gl4.n2ModVolShader.program, "ndcMat");
 	gl4.n2ModVolShader.mvMat = glGetUniformLocation(gl4.n2ModVolShader.program, "mvMat");
@@ -673,59 +704,40 @@ static void gl_create_resources()
 	glCheck();
 }
 
-struct OpenGL4Renderer : OpenGLRenderer
+void OpenGL4Renderer::Term()
 {
-	bool Init() override;
+	termABuffer();
+	framebuffers[0].reset();
+	framebuffers[1].reset();
+	glDeleteSamplers(2, texSamplers);
+	texSamplers[0] = texSamplers[1] = 0;
 
-	void Term() override
-	{
-		termABuffer();
-		glcache.DeleteTextures(1, &stencilTexId);
-		stencilTexId = 0;
-		glcache.DeleteTextures(1, &depthTexId);
-		depthTexId = 0;
-		glcache.DeleteTextures(2, opaqueTexId);
-		opaqueTexId[0] = opaqueTexId[1] = 0;
-		glDeleteFramebuffers(2, geom_fbo);
-		geom_fbo[0] = geom_fbo[1] = 0;
-		glDeleteSamplers(2, texSamplers);
-		texSamplers[0] = texSamplers[1] = 0;
+	TexCache.Clear();
+	clearGpuPreloadedTextures();
+	termGLCommon();
+	gl4_term();
+}
 
-		TexCache.Clear();
-		termGLCommon();
-		gl4_term();
-	}
-
-	bool Render() override
-	{
-		saveCurrentFramebuffer();
-		renderFrame(gl.rendContext->framebufferWidth, gl.rendContext->framebufferHeight);
-		if (gl.rendContext->isRTT) {
-			restoreCurrentFramebuffer();
-			return false;
-		}
-
-		if (!config::EmulateFramebuffer)
-		{
-			frameRendered = true;
-			clearLastFrame = false;
-			drawOSD();
-			renderVideoRouting();
-		}
+bool OpenGL4Renderer::Render()
+{
+	saveCurrentFramebuffer();
+	renderFrame(gl.rendContext->framebufferWidth, gl.rendContext->framebufferHeight);
+	if (gl.rendContext->isRTT) {
 		restoreCurrentFramebuffer();
-
-		return true;
+		return false;
 	}
 
-	GLenum getFogTextureSlot() const override {
-		return GL_TEXTURE5;
+	if (!config::EmulateFramebuffer)
+	{
+		frameRendered = true;
+		clearLastFrame = false;
+		drawOSD();
+		renderVideoRouting();
 	}
-	GLenum getPaletteTextureSlot() const override {
-		return GL_TEXTURE6;
-	}
+	restoreCurrentFramebuffer();
 
-	bool renderFrame(int width, int height);
-};
+	return true;
+}
 
 //setup
 void gl_DebugOutput(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length,
@@ -734,10 +746,9 @@ void gl_DebugOutput(GLenum source, GLenum type, GLuint id, GLenum severity, GLsi
 bool OpenGL4Renderer::Init()
 {
 	findGLVersion();
-	if ((!gl.is_gles && (gl.gl_major < 4 || (gl.gl_major == 4 && gl.gl_minor < 3)))
-			|| (gl.is_gles && (gl.gl_major < 3 || (gl.gl_major == 3 && gl.gl_minor < 2))))
+	if (!GLGraphicsContext::Instance()->hasPerPixel())
 	{
-		WARN_LOG(RENDERER, "Warning: OpenGL version doesn't support per-pixel sorting.");
+		WARN_LOG(RENDERER, "OpenGL context doesn't support the resources required for per-pixel sorting.");
 		return false;
 	}
 	INFO_LOG(RENDERER, "Per-pixel sorting enabled");
@@ -763,34 +774,22 @@ bool OpenGL4Renderer::Init()
 	updateFogTable = true;
 	TextureCacheData::SetDirectXColorOrder(false);
 	TextureCacheData::setUploadToGPUFlavor();
+	custom_texture.setCapabilities(TextureCacheData::getCustomTextureCapabilities());
 
 	return true;
 }
 
 static void resize(int w, int h)
 {
-	if (w > max_image_width || h > max_image_height || stencilTexId == 0)
+	if (w > max_image_width || h > max_image_height || framebuffers[0] == nullptr)
 	{
 		if (w > max_image_width)
 			max_image_width = w;
 		if (h > max_image_height)
 			max_image_height = h;
 
-		if (stencilTexId != 0)
-		{
-			glcache.DeleteTextures(1, &stencilTexId);
-			stencilTexId = 0;
-		}
-		if (depthTexId != 0)
-		{
-			glcache.DeleteTextures(1, &depthTexId);
-			depthTexId = 0;
-		}
-		if (opaqueTexId[0] != 0)
-		{
-			glcache.DeleteTextures(2, opaqueTexId);
-			opaqueTexId[0] = 0;
-		}
+		framebuffers[0].reset();
+		framebuffers[1].reset();
 		gl4CreateTextures(max_image_width, max_image_height);
 		reshapeABuffer(max_image_width, max_image_height);
 	}
@@ -825,38 +824,37 @@ bool OpenGL4Renderer::renderFrame(int rendering_width, int rendering_height)
 	
 	if (config::ModifierVolumes)
 	{
-		create_modvol_shader();
+		gl4CreateModVolShader();
 		glcache.UseProgram(gl4.modvol_shader.program);
 		glUniformMatrix4fv(gl4.modvol_shader.ndcMat, 1, GL_FALSE, &gl4ShaderUniforms.ndcMat[0][0]);
 
 		glcache.UseProgram(gl4.n2ModVolShader.program);
 		glUniformMatrix4fv(gl4.n2ModVolShader.ndcMat, 1, GL_FALSE, &gl4ShaderUniforms.ndcMat[0][0]);
 	}
-	for (auto& it : gl4.shaders)
-		resetN2UniformCache(&it.second);
 	gl4ShaderUniforms.PT_ALPHA=(PT_ALPHA_REF&0xFF)/255.0f;
+	gl4ShaderUniforms.serialId++;
 
 	glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
 
-	GLuint output_fbo;
 	//setup render target first
-	if (is_rtt)
-		output_fbo = BindRTT(false);
+	if (is_rtt) {
+		outputFB = BindRTT(false);
+	}
 	else
 	{
 		this->width = rendering_width;
 		this->height = rendering_height;
 #ifdef LIBRETRO
 		if (config::EmulateFramebuffer)
-			output_fbo = init_output_framebuffer(rendering_width, rendering_height);
+			outputFB = init_output_framebuffer(rendering_width, rendering_height);
 		else
-			output_fbo = postProcessor.getFramebuffer(rendering_width, rendering_height);
+			outputFB = postProcessor.getFramebuffer(rendering_width, rendering_height);
 		glViewport(0, 0, rendering_width, rendering_height);
 #else
-		output_fbo = init_output_framebuffer(rendering_width, rendering_height);
+		outputFB = init_output_framebuffer(rendering_width, rendering_height);
 #endif
 	}
-	if (output_fbo == 0)
+	if (outputFB == nullptr)
 		return false;
 
 	gl4.vbo.nextBuffer();
@@ -919,7 +917,7 @@ bool OpenGL4Renderer::renderFrame(int rendering_width, int rendering_height)
 		glcache.Enable(GL_SCISSOR_TEST);
 	}
 
-	gl4DrawStrips(output_fbo, rendering_width, rendering_height);
+	drawStrips(rendering_width, rendering_height);
 #ifdef LIBRETRO
 	if (!is_rtt && !config::EmulateFramebuffer)
 		postProcessor.render(glsm_get_current_framebuffer());

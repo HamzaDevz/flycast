@@ -77,13 +77,18 @@ Option<int> TextureUpscale("rend.TextureUpscale2", 1);
 Option<int> MaxFilteredTextureSize("rend.MaxFilteredTextureSize", 256);
 Option<float> ExtraDepthScale("rend.ExtraDepthScale", 1.f);
 Option<bool> CustomTextures("rend.CustomTextures");
-Option<bool> PreloadCustomTextures("rend.PreloadCustomTextures");
+Option<int> PreloadCustomTextures("rend.PreloadCustomTextures", 0);
 Option<bool> DumpTextures("rend.DumpTextures");
 Option<bool> DumpUniqueTextures("rend.DumpUniqueTextures");
 Option<bool> DumpReplacedTextures("rend.DumpReplacedTextures");
 Option<int> ScreenStretching("rend.ScreenStretching", 100);
+Option<bool> StretchToFill("rend.StretchToFill");
 Option<bool> Fog("rend.Fog", true);
 Option<bool> FloatVMUs("rend.FloatVMUs");
+#ifdef __ANDROID__
+Option<bool> VmuSecondaryScreen("rend.VmuSecondaryScreen", true);
+Option<int> VmuSecondaryScreenScaling("rend.VmuSecondaryScreenScaling", 0);
+#endif
 Option<bool> Rotate90("rend.Rotate90");
 Option<bool> PerStripSorting("rend.PerStripSorting");
 #ifdef __APPLE__
@@ -113,15 +118,57 @@ Option<bool> ThreadedRendering("rend.ThreadedRendering", true);
 Option<bool> VblankPacing("");
 Option<bool> DupeFrames("rend.DupeFrames", false);
 Option<int> PerPixelLayers("rend.PerPixelLayers", 32);
+
+void ScalePosOption::load()
+{
+	if (settings.hasPerGameConfig())
+	{
+		std::string perGameName = section + "." + name;
+		if (hasEntry(settings.gameId, perGameName))
+			set(doLoad(settings.gameId, perGameName));
+		else
+			set(doLoad(settings.gameId, section + ".rend.NativeDepthInterpolation"));
+	}
+	else
+	{
+		if (hasEntry(section, name))
+		{
+			set(doLoad(section, name));
+			if (isTransient(section, name))
+				override(value);
+		}
+		else
+		{
+			set(doLoad(section, "rend.NativeDepthInterpolation"));
+			if (isTransient(section, "rend.NativeDepthInterpolation"))
+				override(value);
+		}
+	}
+}
 #ifdef TARGET_UWP
-Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", true);
+ScalePosOption ScaleVertexPos(true);
 #else
-Option<bool> NativeDepthInterpolation("rend.NativeDepthInterpolation", false);
+ScalePosOption ScaleVertexPos(false);
 #endif
+
 Option<bool> EmulateFramebuffer("rend.EmulateFramebuffer", false);
 Option<bool> FixUpscaleBleedingEdge("rend.FixUpscaleBleedingEdge", true);
 Option<bool> CustomGpuDriver("rend.CustomGpuDriver", false);
 Option<bool> FramePacing("rend.FramePacing", true);
+
+CustomTexturePreloadMode customTexturePreloadMode()
+{
+	const auto mode = static_cast<CustomTexturePreloadMode>(PreloadCustomTextures.get());
+	switch (mode)
+	{
+	case CustomTexturePreloadMode::Off:
+	case CustomTexturePreloadMode::SystemMemory:
+	case CustomTexturePreloadMode::VideoMemory:
+		return mode;
+	default:
+		return CustomTexturePreloadMode::Off;
+	}
+}
 #ifdef VIDEO_ROUTING
 Option<bool, false> VideoRouting("rend.VideoRouting", false);
 Option<bool, false> VideoRoutingScale("rend.VideoRoutingScale", false);
@@ -245,6 +292,7 @@ Option<std::string, false> LuaFileName("LuaFileName", "flycast.lua");
 // RetroAchievements
 
 Option<bool> EnableAchievements("Enabled", false, "achievements");
+Option<bool> ShowAchievementPopups("Show", true, "achievements");
 Option<bool> AchievementsHardcoreMode("HardcoreMode", false, "achievements");
 OptionString AchievementsUserName("UserName", "", "achievements");
 OptionString AchievementsToken("Token", "", "achievements");

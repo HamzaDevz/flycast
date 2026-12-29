@@ -37,6 +37,7 @@ public:
 
 	const std::string& api_name() { return _api_name; }
 	const std::string& name() { return _name; }
+	const std::string& getRawName() { return rawName.empty() ? _name : rawName; }
 	int maple_port() const { return _maple_port; }
 	virtual void set_maple_port(int port) { _maple_port = port; }
 	const std::string& unique_id() { return _unique_id; }
@@ -159,8 +160,10 @@ protected:
 
 	virtual void registered() {}
 	virtual void refreshName() {}
+	void setTranslatableName(const char *name);
 
 	std::string _name;
+	std::string rawName; // untranslated name (optional)
 	std::string _unique_id;
 	std::shared_ptr<InputMapping> input_mapper;
 	bool rumbleEnabled = false;
@@ -271,6 +274,7 @@ private:
 	bool _is_registered = false;
 	u32 digitalToAnalogState[4];
 	std::unordered_map<DreamcastKey, int> lastAxisValue[4];
+	std::unordered_map<u32, int> lastRawAxisValues;
 	bool perGameMapping = false;
 	bool instanceMapping = false;
 
@@ -284,10 +288,6 @@ private:
 
 	using Lock = std::lock_guard<std::mutex>;
 };
-
-#ifdef TEST_AUTOMATION
-void replay_input();
-#endif
 
 extern u32 kcode[4];
 extern u16 rt[4], lt[4], rt2[4], lt2[4];

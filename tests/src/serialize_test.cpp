@@ -1,6 +1,5 @@
 #include "gtest/gtest.h"
 #include "types.h"
-#include "hw/mem/addrspace.h"
 #include "hw/maple/maple_cfg.h"
 #include "hw/maple/maple_devs.h"
 #include "emulator.h"
@@ -10,10 +9,11 @@ class SerializeTest : public ::testing::Test {
 protected:
 	void SetUp() override
 	{
-		if (!addrspace::reserve())
-			die("addrspace::reserve failed");
-		emu.init();
-		emu.dc_reset(true);
+        emu.init(DC_PLATFORM_DREAMCAST);
+	}
+
+	void TearDown() override {
+		emu.term();
 	}
 };
 
@@ -32,7 +32,7 @@ TEST_F(SerializeTest, SizeTest)
 	std::vector<char> data(30000000);
 	Serializer ser(data.data(), data.size());
 	dc_serialize(ser);
-	ASSERT_EQ(28050889u, ser.size());
+	ASSERT_EQ(28050906u, ser.size());
 }
 
 TEST(SerializerBufferTest, BufferOverflowThrowsException)

@@ -603,10 +603,10 @@ struct retro_core_option_v2_definition option_defs_us[] = {
    },
 #endif
    {
-      CORE_OPTION_NAME "_native_depth_interpolation",
-	  "Native Depth Interpolation",
+      CORE_OPTION_NAME "_scale_vertex_position",
+	  "Scale Vertex Position",
 	  NULL,
-	  "Helps with texture corruption and depth issues on AMD GPUs. Can also help Intel GPUs in some cases.",
+	  "Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases.",
 	  NULL,
 	  "video",
       {
@@ -827,12 +827,13 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       CORE_OPTION_NAME "_preload_custom_textures",
       "Preload Custom Textures",
       NULL,
-      "Preload custom textures at game start. May improve performance but increases memory usage.",
+      "Choose where custom textures are preloaded at game start. System Memory reduces texture popping but uses more system memory. Video Memory preloads directly to the GPU and requires a supported renderer.",
       NULL,
       "hacks",
       {
-         { "disabled", NULL },
-         { "enabled",  NULL },
+         { "disabled",     "Off" },
+         { "enabled",      "System Memory" },
+         { "video_memory", "Video Memory" },
          { NULL, NULL },
       },
       "disabled",

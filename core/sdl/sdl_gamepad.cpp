@@ -19,6 +19,8 @@
 #include "sdl_mappingparser.h"
 #include "oslib/i18n.h"
 #include <cmath>
+#include <map>
+#include <string>
 
 std::map<SDL_JoystickID, std::shared_ptr<SDLGamepad>> SDLGamepad::sdl_gamepads;
 
@@ -699,7 +701,7 @@ SDLMouse::SDLMouse(u32 mouseId) : Mouse("SDL"), mouseId(mouseId)
 void SDLMouse::refreshName()
 {
 	if (mouseId == 0)
-		this->_name = i18n::Ts("Default Mouse");
+		setTranslatableName(Tnop("Default Mouse"));
 	else
-		this->_name = strprintf(i18n::T("Mouse %d"), mouseId);
+		setTranslatableName(strprintf(Tnop("Mouse %d"), mouseId).c_str());
 }

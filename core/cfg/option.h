@@ -17,16 +17,16 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #pragma once
-#include <string>
-#include <vector>
-#include <array>
-#include <cmath>
-#include <type_traits>
 #include "cfg.h"
 #include "hw/maple/maple_cfg.h"
 #ifdef LIBRETRO
 #include <libretro.h>
 #endif
+#include <array>
+#include <cmath>
+#include <string>
+#include <type_traits>
+#include <vector>
 
 namespace config {
 
@@ -99,6 +99,7 @@ private:
 
 	template<typename T, bool PerGameOption>
 	friend class Option;
+	friend class ScalePosOption;
 };
 
 template<typename T, bool PerGameOption = true>
@@ -129,6 +130,9 @@ public:
 
 	void save() const override
 	{
+		if (name.empty())
+			// not a persistent option on this platform
+			return;
 		if (overridden) {
 			if (value == overriddenDefault)
 				return;
@@ -343,7 +347,7 @@ protected:
 	bool overridden = false;
 	Settings& settings;
 };
-#endif
+#endif // !LIBRETRO
 
 using OptionString = Option<std::string>;
 
@@ -447,13 +451,26 @@ extern Option<int> PerPixelLayers;
 #endif
 extern Option<float> ExtraDepthScale;
 extern Option<bool> CustomTextures;
-extern Option<bool> PreloadCustomTextures;
+enum class CustomTexturePreloadMode : int
+{
+	Off = 0,
+	SystemMemory = 1,
+	VideoMemory = 2,
+};
+extern Option<int> PreloadCustomTextures;
+CustomTexturePreloadMode customTexturePreloadMode();
 extern Option<bool> DumpTextures;
 extern Option<bool> DumpUniqueTextures;
 extern Option<bool> DumpReplacedTextures;
 extern Option<int> ScreenStretching;	// in percent. 150 means stretch from 4/3 to 6/3
+extern Option<bool> StretchToFill;
 extern Option<bool> Fog;
 extern Option<bool> FloatVMUs;
+#ifdef __ANDROID__
+extern Option<bool> VmuSecondaryScreen;
+// 0: fit (keep aspect ratio), 1: integer scaling, 2: stretch
+extern Option<int> VmuSecondaryScreenScaling;
+#endif
 extern Option<bool> Rotate90;
 extern Option<bool> PerStripSorting;
 extern Option<bool> DelayFrameSwapping;	// Delay swapping frame until FB_R_SOF matches FB_W_SOF
@@ -473,7 +490,18 @@ extern Option<int> TextureFiltering; // 0: default, 1: force nearest, 2: force l
 extern Option<bool> ThreadedRendering;
 extern Option<bool> VblankPacing;
 extern Option<bool> DupeFrames;
-extern Option<bool> NativeDepthInterpolation;
+#ifndef LIBRETRO
+class ScalePosOption : public Option<bool> {
+public:
+	ScalePosOption(bool defaultValue)
+		: Option<bool>("rend.ScaleVertexPosition", defaultValue)
+	{}
+
+	void load() override;
+	bool& operator=(const bool& v) { return Option<bool>::operator=(v); }
+};
+extern ScalePosOption ScaleVertexPos;
+#endif
 extern Option<bool> EmulateFramebuffer;
 extern Option<bool> FixUpscaleBleedingEdge;
 extern Option<bool> CustomGpuDriver;
@@ -572,6 +600,7 @@ extern Option<std::string, false> LuaFileName;
 // RetroAchievements
 
 extern Option<bool> EnableAchievements;
+extern Option<bool> ShowAchievementPopups;
 extern Option<bool> AchievementsHardcoreMode;
 extern OptionString AchievementsUserName;
 extern OptionString AchievementsToken;

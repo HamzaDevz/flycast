@@ -34,6 +34,7 @@ import com.flycast.emulator.emu.HttpClient;
 import com.flycast.emulator.emu.JNIdc;
 import com.flycast.emulator.periph.InputDeviceManager;
 import com.flycast.emulator.periph.SipEmulator;
+import com.flycast.emulator.vmu.SecondaryDisplayManager;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -64,6 +65,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
     private boolean selectHeld = false;
     private boolean startHeld = false;
     private AndroidStorage storage;
+    private SecondaryDisplayManager secondaryDisplayManager;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -148,6 +150,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         InputDeviceManager.getInstance().startListening(getApplicationContext());
         register(this);
         audioBackend = new AudioBackend();
+        secondaryDisplayManager = new SecondaryDisplayManager(this);
         onConfigurationChanged(getResources().getConfiguration());
 
         // Back button handling on Android 13+
@@ -241,6 +244,8 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         paused = true;
         InputDeviceManager.getInstance().stopListening();
         register(null);
+        if (secondaryDisplayManager != null)
+            secondaryDisplayManager.stop();
         if (audioBackend != null)
             audioBackend.release();
         Emulator.setCurrentActivity(null);
@@ -252,6 +257,8 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         super.onPause();
         resumedCalled = false;
         handleStateChange(true);
+        if (secondaryDisplayManager != null)
+            secondaryDisplayManager.stop();
     }
 
     @Override
@@ -259,6 +266,8 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         super.onResume();
         resumedCalled = true;
         handleStateChange(false);
+        if (secondaryDisplayManager != null)
+            secondaryDisplayManager.start();
     }
 
     @Override
@@ -395,8 +404,21 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         return false;
     }
 
+    private static int scrubKeyCode(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+            // Android subsystem was not able to translate this event, so use the scan code instead
+            keyCode = event.getScanCode();
+            if (keyCode > 0) {
+                // Scan codes to key code conversion must be negative to avoid stomping on existing codes
+                keyCode = -keyCode;
+            }
+        }
+        return keyCode;
+    }
+
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
+        keyCode = scrubKeyCode(keyCode, event);
         if (handleExitButtons(keyCode, event))
             return true;
         if (InputDeviceManager.getInstance().buttonEvent(event.getDeviceId(), keyCode, false))
@@ -417,6 +439,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        keyCode = scrubKeyCode(keyCode, event);
         if (event.getRepeatCount() == 0) {
             if (handleExitButtons(keyCode, event))
                 return true;
@@ -513,7 +536,18 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 else
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                // The secondary display option may have been changed in the settings
+                if (secondaryDisplayManager != null)
+                    secondaryDisplayManager.update();
             }
+        });
+    }
+
+    // Called from native code when a game is loaded or unloaded
+    public void onGameLoaded(boolean loaded) {
+        runOnUiThread(() -> {
+            if (secondaryDisplayManager != null)
+                secondaryDisplayManager.setGameLoaded(loaded);
         });
     }
 
@@ -535,11 +569,11 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
     }
 
     private static native void register(BaseGLActivity activity);
-    
+
 	public String getNativeLibDir() {
         return getApplicationContext().getApplicationInfo().nativeLibraryDir;
     }
-    
+
 	public String getInternalFilesDir() {
         return getFilesDir().getAbsolutePath();
     }

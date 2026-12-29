@@ -18,13 +18,15 @@
  */
 #include "settings.h"
 #include "gui.h"
+#include "hw/pvr/Renderer_if.h"
 #include "wsi/context.h"
 
 enum RenderAPI {
 	OpenGL,
 	Vulkan,
 	DirectX9,
-	DirectX11
+	DirectX11,
+	Metal
 };
 
 void gui_settings_video()
@@ -62,8 +64,15 @@ void gui_settings_video()
 		renderApi = DirectX11;
 		perPixel = true;
 		break;
+	case RenderType::Metal:
+		renderApi = Metal;
+		perPixel = false;
+		break;
+	case RenderType::Metal_OIT:
+		renderApi = Metal;
+		perPixel = true;
+		break;
 	}
-
 	constexpr int apiCount = 0
 		#ifdef USE_VULKAN
 			+ 1
@@ -75,6 +84,9 @@ void gui_settings_video()
 			+ 1
 		#endif
 		#ifdef USE_DX11
+			+ 1
+		#endif
+		#ifdef USE_METAL
 			+ 1
 		#endif
 			;
@@ -110,6 +122,10 @@ void gui_settings_video()
 			ImGui::RadioButton("DirectX 11", &renderApi, DirectX11);
 			ImGui::NextColumn();
 #endif
+#ifdef USE_METAL
+			ImGui::RadioButton("Metal", &renderApi, Metal);
+			ImGui::NextColumn();
+#endif
 			ImGui::Columns(1, nullptr, false);
     	}
     }
@@ -118,11 +134,17 @@ void gui_settings_video()
 		const bool has_per_pixel = GraphicsContext::Instance()->hasPerPixel();
     	int renderer = perPixel ? 2 : config::PerStripSorting ? 1 : 0;
     	ImGui::Columns(has_per_pixel ? 3 : 2, "renderers", false);
-    	ImGui::RadioButton(T("Per Triangle"), &renderer, 0);
+    	{
+    		DisabledScope _(config::PerStripSorting.isReadOnly() && config::PerStripSorting);
+        	ImGui::RadioButton(T("Per Triangle"), &renderer, 0);
+    	}
         ImGui::SameLine();
         ShowHelpMarker(T("Sort transparent polygons per triangle. Fast but may produce graphical glitches"));
     	ImGui::NextColumn();
-    	ImGui::RadioButton(T("Per Strip"), &renderer, 1);
+    	{
+    		DisabledScope _(config::PerStripSorting.isReadOnly() && !config::PerStripSorting);
+        	ImGui::RadioButton(T("Per Strip"), &renderer, 1);
+    	}
         ImGui::SameLine();
         ShowHelpMarker(T("Sort transparent polygons per strip. Faster but may produce graphical glitches"));
         if (has_per_pixel)
@@ -212,46 +234,96 @@ void gui_settings_video()
 			OptionCheckbox(T("Frame Pacing (Experimental)"), config::FramePacing,
 					T("Provide the GPU with presentation timing for each frame to replicate original frame pacing."));
 #else
-	    	if (isVulkan(config::RendererType))
+	    	if (isVulkan(config::RendererType) || isMetal(config::RendererType))
 	    		OptionCheckbox(T("Duplicate frames"), config::DupeFrames, T("Duplicate frames on high refresh rate monitors (120 Hz and higher)"));
 #endif
     	}
     	ImGui::Unindent();
 #endif
     	OptionCheckbox(T("Show VMU In-game"), config::FloatVMUs, T("Show the VMU LCD screens while in-game"));
+#ifdef __ANDROID__
+    	OptionCheckbox(T("Show VMU on Secondary Display"), config::VmuSecondaryScreen,
+    			T("Show the VMU LCD screen of controller A on the secondary display, if any"));
+    	{
+    		DisabledScope scope(!config::VmuSecondaryScreen);
+    		ImGui::Indent();
+    		ImGui::Text("%s", T("Secondary Display Scaling:"));
+    		ImGui::Columns(3, "vmuSecondaryScaling", false);
+    		OptionRadioButton(T("Fit"), config::VmuSecondaryScreenScaling, 0, T("Scale the VMU screen to fill as much of the display as possible while keeping its aspect ratio"));
+    		ImGui::NextColumn();
+    		OptionRadioButton(T("Integer"), config::VmuSecondaryScreenScaling, 1, T("Scale the VMU screen by the largest whole number that fits, for evenly sized pixels"));
+    		ImGui::NextColumn();
+    		OptionRadioButton(T("Stretch"), config::VmuSecondaryScreenScaling, 2, T("Stretch the VMU screen to fill the whole display, ignoring its aspect ratio"));
+    		ImGui::Columns(1, nullptr, false);
+    		ImGui::Unindent();
+    	}
+#endif
     	OptionCheckbox(T("Full Framebuffer Emulation"), config::EmulateFramebuffer,
     			T("Fully accurate VRAM framebuffer emulation. Helps games that directly access the framebuffer for special effects. "
     			"Very slow and incompatible with upscaling and wide screen."));
+		OptionCheckbox(T("Load Custom Textures"), config::CustomTextures,
+				T("Load custom/high-res textures from data/textures/<game id>. Supports KTX2/XUBC7, KTX2/XUASTC, KTX2/ETC1S, DDS/BC7, PNG, and JPEG."));
+		ImGui::Indent();
 		{
-			DisabledScope scope(game_started);
-			OptionCheckbox(T("Load Custom Textures"), config::CustomTextures,
-					T("Load custom/high-res textures from data/textures/<game id>"));
-			ImGui::Indent();
+			DisabledScope customTexturesScope(!config::CustomTextures.get());
+			const bool gpuPreloadSupported = rend_supports_gpu_texture_preload();
+			const int configuredMode = static_cast<int>(config::customTexturePreloadMode());
+			int selectedMode = configuredMode;
 			{
-				DisabledScope scope(!config::CustomTextures.get());
-				OptionCheckbox(T("Preload Custom Textures"), config::PreloadCustomTextures,
-						T("Preload custom textures at game start. May improve performance but increases memory usage"));
+				DisabledScope readOnlyScope(config::PreloadCustomTextures.isReadOnly());
+				ImGui::TextUnformatted(T("Custom Texture Preloading"));
+				ImGui::Columns(3, "custom_texture_preload_modes", false);
+				ImGui::RadioButton(T("Off"), &selectedMode,
+						static_cast<int>(config::CustomTexturePreloadMode::Off));
+				ImGui::SameLine();
+				ShowHelpMarker(T("Load custom textures as needed."));
+				ImGui::NextColumn();
+				ImGui::RadioButton(T("System Memory"), &selectedMode,
+						static_cast<int>(config::CustomTexturePreloadMode::SystemMemory));
+				ImGui::SameLine();
+				ShowHelpMarker(T("Preload custom textures at game start to prevent texture popping. Consumes system memory for the entire texture pack."));
+				ImGui::NextColumn();
+				{
+					DisabledScope videoMemoryScope(!gpuPreloadSupported);
+					ImGui::RadioButton(T("Video Memory"), &selectedMode,
+							static_cast<int>(config::CustomTexturePreloadMode::VideoMemory));
+				}
+				ImGui::SameLine();
+				ShowHelpMarker(gpuPreloadSupported
+						? T("Preload custom textures at game start to prevent texture popping. Consumes video memory for the entire texture pack.")
+						: T("Video-memory custom texture preloading is not supported by the current renderer."));
+				ImGui::Columns(1, nullptr, false);
 			}
-			ImGui::Unindent();
+			if (selectedMode != configuredMode)
+				config::PreloadCustomTextures = selectedMode;
 		}
+		ImGui::Unindent();
     }
 	ImGui::Spacing();
     header(T("Aspect Ratio"));
     {
-    	OptionCheckbox(T("Widescreen"), config::Widescreen,
-    			T("Draw geometry outside of the normal 4:3 aspect ratio. May produce graphical glitches in the revealed areas.\nAspect Fit and shows the full 16:9 content."));
+		OptionCheckbox(T("Widescreen"), config::Widescreen,
+				T("Draw geometry outside of the normal 4:3 aspect ratio. May produce graphical glitches in the revealed areas.\nAspect Fit and shows the full 16:9 content."));
 		{
-			DisabledScope scope(!config::Widescreen || config::IntegerScale);
+			DisabledScope scope(!config::Widescreen || config::IntegerScale || config::StretchToFill);
 
 			ImGui::Indent();
 			OptionCheckbox(T("Super Widescreen"), config::SuperWidescreen,
 					T("Use the full width of the screen or window when its aspect ratio is greater than 16:9.\nAspect Fill and remove black bars. Not compatible with integer scaling."));
 			ImGui::Unindent();
     	}
-    	OptionCheckbox(T("Widescreen Game Cheats"), config::WidescreenGameHacks,
+		OptionCheckbox(T("Widescreen Game Cheats"), config::WidescreenGameHacks,
     			T("Modify the game so that it displays in 16:9 anamorphic format and use horizontal screen stretching. Only some games are supported."));
-    	OptionSlider(T("Horizontal Stretching"), config::ScreenStretching, 100, 250,
-    			T("Stretch the screen horizontally"), "%d%%");
+		{
+			DisabledScope scope(config::SuperWidescreen && config::Widescreen);
+			OptionCheckbox(T("Stretch to Fill"), config::StretchToFill,
+					T("Stretch the screen to fill the entire screen or window."));
+		}
+		{
+			DisabledScope scope(config::StretchToFill);
+			OptionSlider(T("Horizontal Stretching"), config::ScreenStretching, 100, 250,
+					T("Stretch the screen horizontally"), "%d%%");
+		}
     	OptionCheckbox(T("Rotate Screen 90°"), config::Rotate90, T("Rotate the screen 90° counterclockwise"));
     }
 	if (perPixel)
@@ -330,8 +402,8 @@ void gui_settings_video()
     			T("Useful to avoid flashing screen or glitchy videos. Not recommended on slow platforms"));
     	OptionCheckbox(T("Fix Upscale Bleeding Edge"), config::FixUpscaleBleedingEdge,
     			T("Helps with texture bleeding case when upscaling. Disabling it can help if pixels are warping when upscaling in 2D games (MVC2, CVS, KOF, etc.)"));
-    	OptionCheckbox(T("Native Depth Interpolation"), config::NativeDepthInterpolation,
-    			T("Helps with texture corruption and depth issues on AMD GPUs. Can also help Intel GPUs in some cases."));
+    	OptionCheckbox(T("Scale Vertex Position"), config::ScaleVertexPos,
+    			T("Helps with texture corruption and depth issues on AMD and Mali GPUs. Can also help other GPUs in some cases."));
     	OptionCheckbox(T("Copy Rendered Textures to VRAM"), config::RenderToTextureBuffer,
     			T("Copy rendered-to textures back to VRAM. Slower but accurate"));
 		const std::array<int, 5> aniso{ 1, 2, 4, 8, 16 };
@@ -433,6 +505,9 @@ void gui_settings_video()
     	break;
     case DirectX11:
     	config::RendererType = perPixel ? RenderType::DirectX11_OIT : RenderType::DirectX11;
+    	break;
+    case Metal:
+    	config::RendererType = perPixel ? RenderType::Metal_OIT : RenderType::Metal;
     	break;
     }
 }

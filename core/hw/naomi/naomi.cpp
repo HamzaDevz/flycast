@@ -25,6 +25,7 @@
 #include "naomi_cart.h"
 #include "naomi_regs.h"
 #include "naomi_m3comm.h"
+#include "naomi_flashrom.h"
 #include "multiboard.h"
 #include "serialize.h"
 #include "network/output.h"
@@ -126,12 +127,21 @@ static int naomiDmaSched(int tag, int sch_cycl, int jitter, void *arg)
 		void* ptr = CurrentCartridge->GetDmaPtr(block_len);
 		if (block_len == 0)
 		{
-			INFO_LOG(NAOMI, "Aborted DMA transfer. Read past end of cart?");
-			for (u32 i = 0; i < len; i += 8, start += 8)
-				addrspace::write64(start, 0);
+			if (SB_GDDIR == 1)
+			{
+				INFO_LOG(NAOMI, "Aborted DMA transfer. Read past end of cart?");
+				for (u32 i = 0; i < len; i += 8, start += 8)
+					addrspace::write64(start, 0);
+			}
 			break;
 		}
-		WriteMemBlock_nommu_ptr(start, (u32*)ptr, block_len);
+		if (SB_GDDIR == 1) {
+			WriteMemBlock_nommu_ptr(start, (u32*)ptr, block_len);
+		}
+		else {
+			const void *src = GetMemPtr(start, block_len);
+			memcpy(ptr, src, block_len);
+		}
 		CurrentCartridge->AdvancePtr(block_len);
 		len -= block_len;
 		start += block_len;
@@ -165,7 +175,6 @@ static void Naomi_DmaStart(u32 addr, u32 data)
 	else if ((m3comm == nullptr || !m3comm->DmaStart(addr, data)) && CurrentCartridge != nullptr)
 	{
 		DEBUG_LOG(NAOMI, "NAOMI-DMA start addr %08X len %x", SB_GDSTAR, SB_GDLEN);
-		verify(1 == SB_GDDIR);
 		SB_GDST = 1;
 		SB_GDSTARD = SB_GDSTAR & 0x1FFFFFE0;
 		SB_GDLEND = 0;
@@ -215,9 +224,35 @@ void naomi_reg_Init()
 		'0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0'
 	};
 	romSerialId.setData(romSerialData);
+#if 0
+	// Generate random main board serial id
+	u8 mainSerialData[sizeof(romSerialData)];
+	memcpy(mainSerialData, romSerialData, sizeof(romSerialData));
+	for (unsigned i = 52; i < 52 + 16; i++)
+		mainSerialData[i] = (rand() % 10) + '0';
+	u16 crc = eeprom_crc(&mainSerialData[22], 46);
+	mainSerialData[20] = crc >> 8;
+	mainSerialData[21] = crc;
+	mainSerialId.setData(mainSerialData);
+#else
 	mainSerialId.setData(romSerialData);
+#endif
+	mainSerialId.reset();
+	romSerialId.reset();
 	if (dmaSchedId == -1)
 		dmaSchedId = sh4_sched_register(0, naomiDmaSched);
+	if (settings.platform.isArcade())
+	{
+		hollyRegs.setWriteHandler<SB_GDST_addr>(Naomi_DmaStart);
+		hollyRegs.setWriteHandler<SB_GDEN_addr>(Naomi_DmaEnable);
+		if (settings.platform.isNaomi())
+			m3comm = std::make_unique<NaomiM3Comm>();
+		if (settings.naomi.multiboard)
+			multiboard = std::make_unique<Multiboard>();
+		networkOutput.reset();
+		atomiswave::reset();
+		midiffb::reset();
+	}
 }
 
 // Sets the full content of the rom board serial eeprom (132 bytes)
@@ -236,45 +271,27 @@ const u8 *getGameSerialId()
 
 void naomi_reg_Term()
 {
+	naomi_cart_Close();
 	multiboard.reset();
 	m3comm.reset();
 	networkOutput.term();
-	if (dmaSchedId != -1)
-		sh4_sched_unregister(dmaSchedId);
+	sh4_sched_unregister(dmaSchedId);
 	dmaSchedId = -1;
 	midiffb::term();
 }
 
-void naomi_reg_Reset(bool hard)
+void naomi_reg_Reset()
 {
-	hollyRegs.setWriteHandler<SB_GDST_addr>(Naomi_DmaStart);
-	hollyRegs.setWriteHandler<SB_GDEN_addr>(Naomi_DmaEnable);
 	SB_GDST = 0;
 	SB_GDEN = 0;
 	sh4_sched_request(dmaSchedId, -1);
 
 	atomiswave::reset();
 
-	if (hard)
-	{
-		naomi_cart_Close();
-		multiboard.reset();
-		m3comm.reset();
-		if (settings.platform.isNaomi())
-			m3comm = std::make_unique<NaomiM3Comm>();
-		if (settings.naomi.multiboard)
-			multiboard = std::make_unique<Multiboard>();
-		networkOutput.reset();
-		mainSerialId.reset();
-		romSerialId.reset();
-	}
-	else
-	{
-		if (multiboard != nullptr)
-			multiboard->reset();
-		if (m3comm != nullptr)
-			m3comm->closeNetwork();
-	}
+	if (multiboard != nullptr)
+		multiboard->reset();
+	if (m3comm != nullptr)
+		m3comm->closeNetwork();
 	midiffb::reset();
 }
 
@@ -289,40 +306,8 @@ void naomi_Serialize(Serializer& ser)
 }
 void naomi_Deserialize(Deserializer& deser)
 {
-	if (deser.version() < Deserializer::V40)
-	{
-		deser.skip<u32>();	// GSerialBuffer
-		deser.skip<u32>();	// BSerialBuffer
-		deser.skip<int>();	// GBufPos
-		deser.skip<int>();	// BBufPos
-		deser.skip<int>();	// GState
-		deser.skip<int>();	// BState
-		deser.skip<int>();	// GOldClk
-		deser.skip<int>();	// BOldClk
-		deser.skip<int>();	// BControl
-		deser.skip<int>();	// BCmd
-		deser.skip<int>();	// BLastCmd
-		deser.skip<int>();	// GControl
-		deser.skip<int>();	// GCmd
-		deser.skip<int>();	// GLastCmd
-		deser.skip<int>();	// SerStep
-		deser.skip<int>();	// SerStep2
-		deser.skip(69);		// BSerial
-		deser.skip(69);		// GSerial
-	}
-	else
-	{
-		mainSerialId.deserialize(deser);
-		romSerialId.deserialize(deser);
-	}
-	if (deser.version() < Deserializer::V36)
-	{
-		deser.skip<u32>(); // reg_dimm_command;
-		deser.skip<u32>(); // reg_dimm_offsetl;
-		deser.skip<u32>(); // reg_dimm_parameterl;
-		deser.skip<u32>(); // reg_dimm_parameterh;
-		deser.skip<u32>(); // reg_dimm_status;
-	}
+	mainSerialId.deserialize(deser);
+	romSerialId.deserialize(deser);
 	atomiswave::deserialize(deser);
 	midiffb::deserialize(deser);
 	if (deser.version() >= Deserializer::V45)

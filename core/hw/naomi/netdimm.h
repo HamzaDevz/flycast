@@ -19,11 +19,21 @@
 #pragma once
 #include "gdcartridge.h"
 #include "network/net_platform.h"
+#include "util/tsqueue.h"
+#include <memory>
+#include <functional>
+
+//#define NET_TRACE
+
+class NetDimmServer;
 
 class NetDimm : public GDCartridge
 {
 public:
+	enum ServerMsg { ControlRead, Reboot };
+
 	NetDimm(u32 size);
+	~NetDimm();
 
 	void Init(LoadProgress *progress = nullptr, std::vector<u8> *digest = nullptr) override;
 
@@ -31,73 +41,38 @@ public:
 
 	void Deserialize(Deserializer &deser) override;
 
+	u32 getDimmSize() const { return dimm_data_size; }
+
+	u8 *getDimmData(u32 offset) {
+		return &dimm_data[offset & (dimm_data_size - 1)];
+	}
+
+	void controlRead(std::function<void(u32)> callback);
+	void reboot();
+
 protected:
 	void process() override;
 	int schedCallback() override;
 
 private:
-	void systemCmd(int cmd);
-	void netCmd(int cmd);
-
-	template<typename T>
-	void poke(u32 address, T value)
+	struct LocalSocket
 	{
-		static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
-		int size;
-		switch (sizeof(T))
-		{
-		case 1:
-			size = 8;
-			break;
-		case 2:
-			size = 9;
-			break;
-		case 4:
-			size = 10;
-			break;
-		}
-		dimm_command = ((address >> 16) & 0x1ff) | (size << 9) | 0x8000;
-		dimm_offsetl = address & 0xffff;
-		dimm_parameterl = value & 0xffff;
-		dimm_parameterh = value >> 16;
-	}
-
-	sock_t getSocket(int idx)
-	{
-		if (idx < 1 || idx > (int)sockets.size())
-			return INVALID_SOCKET;
-		return sockets[idx - 1].fd;
-	}
-
-	bool isBusy() const
-	{
-		for (const Socket& sock : sockets)
-			if (sock.isBusy())
-				return true;
-		return false;
-	}
-
+#ifdef _MSC_VER
+		using locsize_t = int;
+#else
+		using locsize_t = ssize_t;
+#endif
+		virtual ~LocalSocket() = default;
+		virtual locsize_t sendto(const void *data, locsize_t len, int flags,
+				const sockaddr *addr, socklen_t addrlen) = 0;
+		virtual locsize_t recvfrom(void *data, locsize_t len, int flags,
+				sockaddr *addr, socklen_t *addrlen) = 0;
+	};
 	struct Socket {
 		Socket() = default;
 		Socket(sock_t fd) : fd(fd) {}
 
-		int close()
-		{
-			int rc = 0;
-			if (fd != INVALID_SOCKET)
-				rc = ::closesocket(fd);
-			fd = INVALID_SOCKET;
-			connecting = false;
-			receiving = false;
-			sending = false;
-			connectTimeout = 0;
-			connectTime = 0;
-			sendTimeout = 0;
-			sendTime = 0;
-			recvTimeout = 0;
-			recvTime = 0;
-			return rc;
-		}
+		int close();
 
 		bool isClosed() const {
 			return fd == INVALID_SOCKET;
@@ -122,13 +97,66 @@ private:
 		u64 recvTimeout = 0;
 		u64 recvTime = 0;
 		int lastError = 0;
+		int port = 0;
+		sockaddr *srcAddr = nullptr;
+		socklen_t *addrLen = nullptr;
+		std::unique_ptr<LocalSocket> localSocket;
+#ifdef NET_TRACE
+		void openTrace();
+		void closeTrace();
+		void traceRecv(const u8 *data, size_t len);
+		void traceSend(const u8 *data, size_t len);
+
+		FILE *trcFile = nullptr;
+#endif
 	};
+
+	void systemCmd(int cmd);
+	void netCmd(int cmd);
+	void wccfInterceptSocket(Socket &socket, sockaddr_in& addr);
+
+	template<typename T>
+	void poke(u32 address, T value)
+	{
+		static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
+		int size;
+		switch (sizeof(T))
+		{
+		case 1:
+			size = 8;
+			break;
+		case 2:
+			size = 9;
+			break;
+		case 4:
+			size = 10;
+			break;
+		}
+		dimm_command = ((address >> 16) & 0x1ff) | (size << 9) | 0x8000;
+		dimm_offsetl = address & 0xffff;
+		dimm_parameterl = value & 0xffff;
+		dimm_parameterh = value >> 16;
+	}
+
+	sock_t getSocket(int idx);
+
+	bool isBusy() const
+	{
+		for (const Socket& sock : sockets)
+			if (sock.isBusy())
+				return true;
+		return false;
+	}
+
 	std::vector<Socket> sockets;
-	bool dnsInProgress = false;
+	int lastError = 0; // for socket() and select()
 	u32 serverIp = 0; //0x0100007f for testing only
-	bool finalTuned = false;
+	bool wccf = false;
 
 	u32 dimmBufferOffset = 0x0f000000;
+	std::unique_ptr<NetDimmServer> server;
+	std::function<void(u32)> controlReadCallback;
+	TsQueue<ServerMsg> serverQueue;
 
-	static constexpr int POLL_CYCLES = SH4_MAIN_CLOCK / 60;
+	static constexpr int POLL_CYCLES = SH4_MAIN_CLOCK / 120;
 };

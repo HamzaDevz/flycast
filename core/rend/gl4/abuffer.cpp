@@ -54,7 +54,6 @@ out vec4 FragColor;
 
 uint pixel_list[MAX_PIXELS_PER_FRAGMENT];
 
-
 int fillAndSortFragmentArray(ivec2 coords)
 {
 	uint idx = imageLoad(abufferPointerImg, coords).x;
@@ -201,8 +200,6 @@ void main(void)
 {
 	ivec2 coords = ivec2(gl_FragCoord.xy);
 	// Compute and output final color for the frame buffer
-	// Visualize the number of layers in use
-	//FragColor = vec4(float(fillAndSortFragmentArray(coords)) / float(MAX_PIXELS_PER_FRAGMENT * 4), 0, 0, 1);
 	FragColor = resolveAlphaBlend(coords);
 
 	// Reset pointers
@@ -235,7 +232,11 @@ in vec3 vtx_uv;
 void main(void)
 {
 #if MV_MODE == MV_XOR || MV_MODE == MV_OR
+  #if SCALE_POS == 1
+	setFragDepth(vtx_uv.z * gl_FragCoord.w);
+  #else
 	setFragDepth(vtx_uv.z);
+  #endif
 #endif
 	ivec2 coords = ivec2(gl_FragCoord.xy);
 	
@@ -306,25 +307,26 @@ static void compileFinalAndModVolShaders()
 			OpenGl4Source finalShader;
 			finalShader.addConstant("MAX_PIXELS_PER_FRAGMENT", maxLayers)
 					.addConstant("DITHERING", i)
-					.addConstant("DIV_POS_Z", 0)
+					.addConstant("SCALE_POS", 0)
 					.addSource(ShaderHeader)
 					.addSource(final_shader_source);
 			gl4CompilePipelineShader(&g_abuffer_final_shader[i], finalShader.generate().c_str(), vertexShader.generate().c_str());
 		}
 	}
-	if (g_abuffer_tr_modvol_shaders[0].program == 0)
+	for (int mode = 0; mode < ModeCount; mode++)
 	{
+		auto& shader = g_abuffer_tr_modvol_shaders[mode];
+		glUpdateModVolScale(shader);
+		if (shader.program != 0)
+			continue;
 		OpenGl4Source modVolShader;
 		modVolShader.addConstant("MAX_PIXELS_PER_FRAGMENT", maxLayers)
-			.addConstant("DIV_POS_Z", config::NativeDepthInterpolation)
+			.addConstant("SCALE_POS", shader.scalePos)
+			.addConstant("MV_MODE", mode)
 			.addSource(ShaderHeader)
 			.addSource(tr_modvol_shader_source);
-		for (int mode = 0; mode < ModeCount; mode++)
-		{
-			modVolShader.setConstant("MV_MODE", mode);
-			g_abuffer_tr_modvol_shaders[mode].pp_Gouraud = false;
-			gl4CompilePipelineShader(&g_abuffer_tr_modvol_shaders[mode], modVolShader.generate().c_str(), nullptr);
-		}
+		shader.pp_Gouraud = false;
+		gl4CompilePipelineShader(&shader, modVolShader.generate().c_str(), nullptr);
 	}
 }
 
@@ -361,7 +363,7 @@ void initABuffer()
 		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 		glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, max_image_width, max_image_height);
-		glBindImageTexture(4, pixels_pointers, 0, false, 0,  GL_READ_WRITE, GL_R32UI);
+		glBindImageTexture(ABUFFER_POINTER_IMAGE_UNIT, pixels_pointers, 0, false, 0,  GL_READ_WRITE, GL_R32UI);
 		glCheck();
 	}
 
@@ -387,7 +389,7 @@ void initABuffer()
 		OpenGl4Source vertexShader;
 		vertexShader.addSource(VertexShaderSource);
 		OpenGl4Source clearShader;
-		clearShader.addConstant("DIV_POS_Z", 0)
+		clearShader.addConstant("SCALE_POS", 0)
 				.addSource(ShaderHeader)
 				.addSource(clear_shader_source);
 		gl4CompilePipelineShader(&g_abuffer_clear_shader, clearShader.generate().c_str(), vertexShader.generate().c_str());
@@ -480,7 +482,7 @@ static void abufferDrawQuad()
 	glCheck();
 }
 
-void DrawTranslucentModVols(int first, int count, bool useOpaqueGeom)
+void OpenGL4Renderer::drawTranslucentModVols(int first, int count, bool useOpaqueGeom)
 {
 	if (count == 0 || gl.rendContext->modtrig.empty())
 		return;
@@ -503,7 +505,7 @@ void DrawTranslucentModVols(int first, int count, bool useOpaqueGeom)
 
 	ModifierVolumeParam* params = useOpaqueGeom ? &gl.rendContext->global_param_mvo[first] : &gl.rendContext->global_param_mvo_tr[first];
 
-	glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+	glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 
 	int mod_base = -1;
 
@@ -532,9 +534,9 @@ void DrawTranslucentModVols(int first, int count, bool useOpaqueGeom)
 		glcache.UseProgram(shader->program);
 		gl4ShaderUniforms.Set(shader);
 
-		SetCull(param.isp.CullMode); glCheck();
+		setCull(param.isp.CullMode); glCheck();
 
-		glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+		glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
 		glDrawArrays(GL_TRIANGLES, param.first * 3, param.count * 3); glCheck();
 
@@ -545,7 +547,7 @@ void DrawTranslucentModVols(int first, int count, bool useOpaqueGeom)
 			glcache.UseProgram(shader->program);
 			gl4ShaderUniforms.Set(shader);
 
-			glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+			glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 			glDrawArrays(GL_TRIANGLES, mod_base * 3, (param.first + param.count - mod_base) * 3); glCheck();
 			mod_base = -1;
 		}
@@ -578,8 +580,8 @@ void checkOverflowAndReset()
 //		}
 //	}
 	// Reset counter
-	max_pixel_index = 0;
- 	glBufferSubData(GL_ATOMIC_COUNTER_BUFFER, 0 , sizeof(GLuint), &max_pixel_index);
+	glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, atomic_buffer);
+	glBufferSubData(GL_ATOMIC_COUNTER_BUFFER, 0 , sizeof(GLuint), &max_pixel_index);
 }
 
 void renderABuffer(bool lastPass)
@@ -589,23 +591,25 @@ void renderABuffer(bool lastPass)
 	if (lastPass && config::EmulateFramebuffer && gl.rendContext->fb_W_CTRL.fb_dither && gl.rendContext->fb_W_CTRL.fb_packmode <= 3)
 	{
 		glcache.UseProgram(g_abuffer_final_shader[1].program);
+		float ditherDivisor[4];
 		switch (gl.rendContext->fb_W_CTRL.fb_packmode)
 		{
 		case 0: // 0555 KRGB 16 bit
 		case 3: // 1555 ARGB 16 bit
-			gl4ShaderUniforms.ditherDivisor[0] = gl4ShaderUniforms.ditherDivisor[1] = gl4ShaderUniforms.ditherDivisor[2] = 2.f;
+			ditherDivisor[0] = ditherDivisor[1] = ditherDivisor[2] = 2.f;
 			break;
 		case 1: // 565 RGB 16 bit
-			gl4ShaderUniforms.ditherDivisor[0] = gl4ShaderUniforms.ditherDivisor[2] = 2.f;
-			gl4ShaderUniforms.ditherDivisor[1] = 4.f;
+			ditherDivisor[0] = ditherDivisor[2] = 2.f;
+			ditherDivisor[1] = 4.f;
 			break;
 		case 2: // 4444 ARGB 16 bit
-			gl4ShaderUniforms.ditherDivisor[0] = gl4ShaderUniforms.ditherDivisor[1] = gl4ShaderUniforms.ditherDivisor[2] = 1.f;
+			ditherDivisor[0] = ditherDivisor[1] = ditherDivisor[2] = 1.f;
 			break;
 		default:
 			break;
 		}
-		gl4ShaderUniforms.ditherDivisor[3] = 1.f;
+		ditherDivisor[3] = 1.f;
+		glUniform4fv(g_abuffer_final_shader[1].ditherDivisor, 1, ditherDivisor);
 		gl4ShaderUniforms.Set(&g_abuffer_final_shader[1]);
 	}
 	else {
@@ -616,7 +620,7 @@ void renderABuffer(bool lastPass)
 	glcache.Disable(GL_DEPTH_TEST);
 	glcache.Disable(GL_CULL_FACE);
 	glcache.Disable(GL_SCISSOR_TEST);
-	glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+	glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
 	glcache.Disable(GL_BLEND);
 
 	abufferDrawQuad();

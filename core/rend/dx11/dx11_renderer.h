@@ -54,10 +54,18 @@ struct DX11Renderer : public Renderer
 	}
 
 	bool RenderLastFrame() override;
+	void processCustomTexturePreloads() override;
+	bool supportsGpuTexturePreload() const override { return true; }
 	BaseTextureCacheData *GetTexture(TSP tsp, TCW tcw, int area) override;
 	bool GetLastFrame(std::vector<u8>& data, int& width, int& height) override;
 
 protected:
+	void clearTextureCache() override
+	{
+		texCache.Clear();
+		texCache.Cleanup();
+	}
+
 	struct VertexConstants
 	{
 	    float transMatrix[4][4];
@@ -90,7 +98,7 @@ protected:
 	bool ensureBufferSize(ComPtr<ID3D11Buffer>& buffer, D3D11_BIND_FLAG bind, u32& currentSize, u32 minSize);
 	void createDepthTexAndView(ComPtr<ID3D11Texture2D>& texture, ComPtr<ID3D11DepthStencilView>& view, int width, int height, DXGI_FORMAT format = DXGI_FORMAT_D24_UNORM_S8_UINT, UINT bindFlags = 0);
 	void createTexAndRenderTarget(ComPtr<ID3D11Texture2D>& texture, ComPtr<ID3D11RenderTargetView>& renderTarget, int width, int height);
-	void configVertexShader();
+	bool configVertexShader();
 	void uploadGeometryBuffers();
 	void setupPixelShaderConstants();
 	void updateFogTexture();
@@ -104,6 +112,7 @@ protected:
 	void resetContextState();
 	void drawOSD();
 	TileClipping setTileClip(u32 val, Rect& rect);
+	void makeSecondAccumFB();
 
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> deviceContext;
@@ -122,6 +131,10 @@ protected:
 	ComPtr<ID3D11Texture2D> rttDepthTex;
 	ComPtr<ID3D11DepthStencilView> rttDepthTexView;
 
+	ComPtr<ID3D11Texture2D> fbSecondAccumTex;
+	ComPtr<ID3D11RenderTargetView> fbSecondAccum;
+	ComPtr<ID3D11ShaderResourceView> fbSecondAccumView;
+
 	BlendStates blendStates;
 	DepthStencilStates depthStencilStates;
 	Samplers *samplers;
@@ -135,9 +148,10 @@ protected:
 	float aspectRatio = 4.f / 3.f;
 	bool dithering = false;
 	rend_context *rendContext;
+	bool renderingToSecAccum = false;
 
 private:
-	void prepareRttRenderTarget(u32 texAddress);
+	bool prepareRttRenderTarget(u32 texAddress);
 	void setBaseScissor();
 	void drawStrips();
 	template <u32 Type, bool SortingEnabled>

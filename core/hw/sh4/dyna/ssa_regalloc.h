@@ -24,6 +24,7 @@
 #include "hw/sh4/modules/mmu.h"
 #include "ssa.h"
 
+#include <array>
 #include <deque>
 #include <map>
 #include <vector>
@@ -37,19 +38,18 @@ public:
 	RegAlloc() = default;
 	virtual ~RegAlloc() = default;
 
-	void DoAlloc(RuntimeBlockInfo* block, const nreg_t* regs_avail, const nregf_t* regsf_avail)
+	template<std::size_t N, std::size_t NF>
+	void DoAlloc(RuntimeBlockInfo* block, const std::array<nreg_t, N>& regs_avail, const std::array<nregf_t, NF>& regsf_avail)
 	{
 		this->block = block;
 		SSAOptimizer optim(block);
 		optim.AddVersionPass();
 
 		verify(host_gregs.empty());
-		while (*regs_avail != (nreg_t)-1)
-			host_gregs.push_back(*regs_avail++);
+		host_gregs.insert(host_gregs.end(), regs_avail.begin(), regs_avail.end());
 
 		verify(host_fregs.empty());
-		while (*regsf_avail != (nregf_t)-1)
-			host_fregs.push_back(*regsf_avail++);
+		host_fregs.insert(host_fregs.end(), regsf_avail.begin(), regsf_avail.end());
 	}
 
 	void OpBegin(shil_opcode* op, int opid)
@@ -59,7 +59,7 @@ public:
 		{
 			FlushAllRegs(true);
 		}
-		else if (mmu_enabled() && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref))
+		else if (mmu::enabled() && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref))
 		{
 			FlushAllRegs(false);
 		}
@@ -416,7 +416,7 @@ private:
 			shil_opcode* op = &block->oplist[i];
 			// if a subsequent op needs all or some regs flushed to mem
 			// TODO we could look at the ifb op to optimize what to flush
-			if (op->op == shop_ifb || (mmu_enabled() && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref)))
+			if (op->op == shop_ifb || (mmu::enabled() && (op->op == shop_readm || op->op == shop_writem || op->op == shop_pref)))
 				return true;
 			if (op->op == shop_sync_sr && (/*reg == reg_sr_T ||*/ reg == reg_sr_status || (reg >= reg_r0 && reg <= reg_r7)
 					|| (reg >= reg_r0_Bank && reg <= reg_r7_Bank)))

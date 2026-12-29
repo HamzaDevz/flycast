@@ -63,6 +63,11 @@ private:
 void InitAudio();
 void TermAudio();
 void WriteSample(s16 right, s16 left);
+// Writes the console audio to a WAV file until StopAudioCapture() is called or the game is unloaded.
+// The capture also ends if the file can't be written or reaches the maximum size of a WAV file (6h46).
+bool StartAudioCapture(const std::string& path, std::string& error);
+// Returns false and sets error if the capture ended early or the file couldn't be finished
+bool StopAudioCapture(std::string& error);
 
 void StartAudioRecording(bool eight_khz);
 u32 RecordAudio(void *buffer, u32 samples);
@@ -73,8 +78,10 @@ constexpr u32 SAMPLE_COUNT = 512;	// AudioBackend::push() is always called with 
 class RingBuffer
 {
 	std::vector<u8> buffer;
-	std::atomic_int readCursor { 0 };
-	std::atomic_int writeCursor { 0 };
+	// The producer and the audio callback each update one cursor: keep them on
+	// separate cache lines.
+	alignas(64) std::atomic_int readCursor { 0 };
+	alignas(64) std::atomic_int writeCursor { 0 };
 
 	u32 readSize() {
 		return (u32)((writeCursor - readCursor + buffer.size()) % buffer.size());

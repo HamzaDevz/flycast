@@ -19,6 +19,7 @@
 
 #include <cmath>
 #include <memory>
+#include <string>
 
 #ifdef GLES
 #ifndef GL_RED
@@ -31,6 +32,115 @@
 #define GL_MINOR_VERSION                  0x821C
 #endif
 #endif
+
+namespace
+{
+#if defined(_WIN32)
+using TextureStorage2DProc = void (__stdcall *)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+using CompressedTextureSubImage2DProc = void (__stdcall *)(GLenum, GLint, GLint, GLint,
+		GLsizei, GLsizei, GLenum, GLsizei, const void *);
+#else
+using TextureStorage2DProc = void (*)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+using CompressedTextureSubImage2DProc = void (*)(GLenum, GLint, GLint, GLint,
+		GLsizei, GLsizei, GLenum, GLsizei, const void *);
+#endif
+
+#if !defined(TARGET_IPHONE)
+TextureStorage2DProc textureStorage2DProc = nullptr;
+CompressedTextureSubImage2DProc compressedTextureSubImage2DProc = nullptr;
+#endif
+}
+
+bool hasGlExtension(const char *wanted)
+{
+#if !defined(GLES2)
+	if (!gl.is_gles && gl.gl_major >= 3)
+	{
+		GLint count = 0;
+		glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+		for (GLint i = 0; i < count; ++i)
+		{
+			const char *extension = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, i));
+			if (extension != nullptr && !strcmp(extension, wanted))
+				return true;
+		}
+		return false;
+	}
+#endif
+	const char *extensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+	if (extensions == nullptr)
+		return false;
+	const std::string allExtensions = std::string(" ") + extensions + " ";
+	return allExtensions.find(std::string(" ") + wanted + " ") != std::string::npos;
+}
+
+namespace
+{
+void findTextureStorageSupport()
+{
+	gl.textureStorageSupported = false;
+#if !defined(TARGET_IPHONE)
+	textureStorage2DProc = nullptr;
+	compressedTextureSubImage2DProc = nullptr;
+#endif
+	const bool core = gl.is_gles
+			? gl.gl_major >= 3
+			: gl.gl_major > 4 || (gl.gl_major == 4 && gl.gl_minor >= 2);
+	const bool arb = !gl.is_gles && hasGlExtension("GL_ARB_texture_storage");
+	const bool ext = hasGlExtension("GL_EXT_texture_storage");
+	if (!core && !arb && !ext)
+		return;
+
+#if defined(TARGET_IPHONE)
+	gl.textureStorageSupported = core;
+#else
+#if defined(LIBRETRO)
+	const char *procName = core || arb ? "glTexStorage2D" : "glTexStorage2DEXT";
+	glsm_ctx_proc_address_t procAddress{};
+	if (glsm_ctl(GLSM_CTL_PROC_ADDRESS_GET, &procAddress) && procAddress.addr != nullptr)
+	{
+		textureStorage2DProc = reinterpret_cast<TextureStorage2DProc>(procAddress.addr(procName));
+		compressedTextureSubImage2DProc = reinterpret_cast<CompressedTextureSubImage2DProc>(
+				procAddress.addr("glCompressedTexSubImage2D"));
+	}
+#else
+	if (core || arb)
+		textureStorage2DProc = reinterpret_cast<TextureStorage2DProc>(glTexStorage2D);
+	else
+		textureStorage2DProc = reinterpret_cast<TextureStorage2DProc>(glTexStorage2DEXT);
+	compressedTextureSubImage2DProc = reinterpret_cast<CompressedTextureSubImage2DProc>(
+			glCompressedTexSubImage2D);
+#endif
+	gl.textureStorageSupported = textureStorage2DProc != nullptr
+			&& compressedTextureSubImage2DProc != nullptr;
+#endif
+}
+}
+
+bool allocateImmutableTextureStorage(GLsizei levels, GLenum internalFormat,
+		GLsizei width, GLsizei height)
+{
+	if (!gl.textureStorageSupported)
+		return false;
+#if defined(TARGET_IPHONE)
+	glTexStorage2D(GL_TEXTURE_2D, levels, internalFormat, width, height);
+#else
+	textureStorage2DProc(GL_TEXTURE_2D, levels, internalFormat, width, height);
+#endif
+	return true;
+}
+
+void uploadCompressedTextureSubImage2D(GLint level, GLsizei width, GLsizei height,
+		GLenum format, GLsizei imageSize, const void *data)
+{
+#if defined(TARGET_IPHONE)
+	glCompressedTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, width, height,
+			format, imageSize, data);
+#else
+	compressedTextureSubImage2DProc(GL_TEXTURE_2D, level, 0, 0, width, height,
+			format, imageSize, data);
+#endif
+}
 
 //Fragment and vertex shaders code
 
@@ -107,17 +217,23 @@ void main()
 	vpos.z = depth_scale.x + depth_scale.y * vpos.w;
 	vpos.xy *= vpos.w;
 #else
-	#if DIV_POS_Z == 1
-		vpos /= vpos.z;
-		vpos.z = vpos.w;
-	#endif
-	#if pp_Gouraud == 1 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1
 		vtx_base *= vpos.z;
 		vtx_offs *= vpos.z;
 	#endif
-	vtx_uv = vec3(in_uv, vpos.z);
-	#if DIV_POS_Z != 1
-		vtx_uv.xy *= vpos.z;
+	vtx_uv = vec3(in_uv * vpos.z, vpos.z);
+	#if SCALE_POS == 1
+		// Same screen position, but keep clip coords small so the GPU clipper
+		// never sees huge values. Varyings are pre-multiplied by the clip w and
+		// recovered in the fragment shader with gl_FragCoord.w.
+		highp float s = 1.0 / max(1.0, max(abs(vpos.x), abs(vpos.y)));
+		vpos = vec4(vpos.xy * s, 0.0, s);
+		vtx_uv *= s;
+		#if pp_Gouraud == 1
+			vtx_base *= s;
+			vtx_offs *= s;
+		#endif
+	#else
 		vpos.w = 1.0;
 		vpos.z = 0.0;
 	#endif
@@ -149,6 +265,12 @@ uniform lowp vec2 texSize;
 #if DITHERING == 1
 uniform lowp vec4 ditherDivisor;
 #endif
+#if SECACCUM == 1
+uniform sampler2D secAccum;
+#if TARGET_GL == GLES2 || TARGET_GL == GL2
+uniform lowp vec2 secAccumSize;
+#endif
+#endif
 
 /* Vertex input*/
 INTERPOLATION in highp vec4 vtx_base;
@@ -160,8 +282,6 @@ lowp float fog_mode2(highp float w)
 	highp float z = clamp(
 #if TARGET_GL == GLES2
 						  vtx_uv.z
-#elif DIV_POS_Z == 1
-						  sp_FOG_DENSITY / w
 #else
 						  sp_FOG_DENSITY * w
 #endif
@@ -202,7 +322,7 @@ lowp vec4 getPaletteEntry(highp float colorIndex)
 
 lowp vec4 palettePixel(highp vec3 coords)
 {
-#if TARGET_GL == GLES2 || TARGET_GL == GL2 || DIV_POS_Z == 1
+#if TARGET_GL == GLES2 || TARGET_GL == GL2
 	return getPaletteEntry(texture(tex, coords.xy).FOG_CHANNEL);
 #else
 	return getPaletteEntry(textureProj(tex, coords).FOG_CHANNEL);
@@ -214,7 +334,7 @@ lowp vec4 palettePixel(highp vec3 coords)
 
 lowp vec4 palettePixelBilinear(highp vec3 coords)
 {
-#if TARGET_GL != GLES2 && TARGET_GL != GL2 && DIV_POS_Z != 1
+#if TARGET_GL != GLES2 && TARGET_GL != GL2
 	coords.xy /= coords.z;
 #endif
 #if TARGET_GL != GLES2 && TARGET_GL != GL2
@@ -252,6 +372,8 @@ lowp vec4 palettePixelBilinear(highp vec3 coords)
 
 #if TARGET_GL == GLES2
 #define depth gl_FragCoord.w
+#elif SCALE_POS == 1
+#define depth (vtx_uv.z * gl_FragCoord.w)
 #else
 #define depth vtx_uv.z
 #endif
@@ -265,9 +387,10 @@ void main()
 			discard;
 	#endif
 	
+#if SECACCUM == 0
 	highp vec4 color = vtx_base;
 	highp vec4 offset = vtx_offs;
-	#if pp_Gouraud == 1 && TARGET_GL != GLES2 && DIV_POS_Z != 1
+	#if pp_Gouraud == 1 && TARGET_GL != GLES2
 		color /= vtx_uv.z;
 		offset /= vtx_uv.z;
 	#endif
@@ -280,7 +403,7 @@ void main()
 	#if pp_Texture==1
 	{
 		#if pp_Palette == 0
-		  #if TARGET_GL == GLES2 || TARGET_GL == GL2 || DIV_POS_Z == 1
+		  #if TARGET_GL == GLES2 || TARGET_GL == GL2
 			lowp vec4 texcol = texture(tex, vtx_uv.xy);
 		  #else
 			lowp vec4 texcol = textureProj(tex, vtx_uv);
@@ -347,12 +470,19 @@ void main()
 		if (cp_AlphaTestValue > color.a)
 			discard;
 		color.a = 1.0;
-	#endif 
-
+	#endif
 	//color.rgb = vec3(vtx_uv.z * sp_FOG_DENSITY / 128.0);
+#else
+	// SECACCUM == 1
+	#if TARGET_GL != GLES2 && TARGET_GL != GL2
+		mediump vec2 secAccumSize = vec2(textureSize(secAccum, 0));
+	#endif
+	highp vec4 color = texture(secAccum, gl_FragCoord.xy / secAccumSize);
+#endif
+
 #if TARGET_GL != GLES2
-#if DIV_POS_Z == 1
-	highp float w = 100000.0 / vtx_uv.z;
+#if SCALE_POS == 1
+	highp float w = 100000.0 * vtx_uv.z * gl_FragCoord.w;
 #else
 	highp float w = 100000.0 * vtx_uv.z;
 #endif
@@ -383,8 +513,8 @@ in highp vec3 vtx_uv;
 void main()
 {
 #if TARGET_GL != GLES2
-#if DIV_POS_Z == 1
-	highp float w = 100000.0 / vtx_uv.z;
+#if SCALE_POS == 1
+	highp float w = 100000.0 * vtx_uv.z * gl_FragCoord.w;
 #else
 	highp float w = 100000.0 * vtx_uv.z;
 #endif
@@ -395,6 +525,7 @@ void main()
 )";
 
 void os_VideoRoutingTermGL();
+static bool CompilePipelineShader(PipelineShader* s);
 
 GLCache glcache;
 gl_ctx gl;
@@ -433,10 +564,6 @@ void do_swap_automation()
 		dump_screenshot(img, framebuffer->getWidth(), framebuffer->getHeight());
 		delete[] img;
 		dc_exit();
-		void sdl_window_destroy();
-		sdl_window_destroy(); // avoid crash
-		flycast_term();
-		exit(0);
 	}
 }
 
@@ -477,6 +604,7 @@ void termGLCommon()
 	gl.ofbo2.framebuffer.reset();
 	gl.fbscaling.framebuffer.reset();
 	gl.videorouting.framebuffer.reset();
+	gl.secondaryBuffer.reset();
 	termVmuLightgun();
 #ifdef LIBRETRO
 	postProcessor.term();
@@ -570,6 +698,7 @@ void findGLVersion()
     	gl.highp_float_supported = true;
     	gl.border_clamp_supported = true;
 	}
+	findTextureStorageSupport();
 	gl.max_anisotropy = 1.f;
 #if !defined(GLES2)
 	if (gl.gl_major >= 3)
@@ -622,7 +751,7 @@ void findGLVersion()
 
 struct ShaderUniforms_t ShaderUniforms;
 
-GLuint gl_CompileShader(const char* shader,GLuint type)
+static GLuint gl_CompileShader(const char* shader,GLuint type)
 {
 	GLint result;
 	GLint compile_log_len;
@@ -698,7 +827,6 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader)
 		INFO_LOG(RENDERER, "// VERTEX SHADER\n%s\n// END", vertexShader);
 		INFO_LOG(RENDERER, "// FRAGMENT SHADER\n%s\n// END", fragmentShader);
 		throw RendererException(i18n::T("OpenGL shader compilation failed"));
-		// FIXME MINIDUMP-8A1, MINIDUMP-8A2, MINIDUMP-7YE
 	}
 	glDetachShader(program, vs);
 	glDetachShader(program, ps);
@@ -713,7 +841,7 @@ GLuint gl_CompileAndLink(const char *vertexShader, const char *fragmentShader)
 PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 		bool pp_Texture, bool pp_UseAlpha, bool pp_IgnoreTexA, u32 pp_ShadInstr, bool pp_Offset,
 		u32 pp_FogCtrl, bool pp_Gouraud, bool pp_BumpMap, bool fog_clamping, bool trilinear,
-		int palette, bool naomi2, bool dithering)
+		int palette, bool naomi2, bool dithering, bool secAccum)
 {
 	u32 rv=0;
 
@@ -731,8 +859,9 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 	rv <<= 1; rv |= trilinear;
 	rv <<= 2; rv |= palette;
 	rv <<= 1; rv |= naomi2;
-	rv <<= 1, rv |= !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
+	rv <<= 1, rv |= !settings.platform.isNaomi2() && config::ScaleVertexPos;
 	rv <<= 1; rv |= dithering;
+	rv <<= 1; rv |= secAccum;
 
 	PipelineShader *shader = &gl.shaders[rv];
 	if (shader->program == 0)
@@ -751,20 +880,55 @@ PipelineShader *GetProgram(bool cp_AlphaTest, bool pp_InsideClipping,
 		shader->trilinear = trilinear;
 		shader->palette = palette;
 		shader->naomi2 = naomi2;
-		shader->divPosZ = !settings.platform.isNaomi2() && config::NativeDepthInterpolation;
+		shader->scalePos = !settings.platform.isNaomi2() && config::ScaleVertexPos;
 		shader->dithering = dithering;
+		shader->secAccum = secAccum;
+		shader->uniformSerialId = 0;
 		CompilePipelineShader(shader);
 	}
 
 	return shader;
 }
 
+void ShaderUniforms_t::Set(PipelineShader* s)
+{
+	if (s->uniformSerialId == serialId)
+		return;
+	s->uniformSerialId = serialId;
+	if (s->cp_AlphaTestValue!=-1)
+		glUniform1f(s->cp_AlphaTestValue,PT_ALPHA);
+
+	if (s->depth_scale!=-1)
+		glUniform4fv( s->depth_scale, 1, depth_coefs);
+
+	if (s->sp_FOG_DENSITY!=-1)
+		glUniform1f( s->sp_FOG_DENSITY,fog_den_float);
+
+	if (s->sp_FOG_COL_RAM!=-1)
+		glUniform3fv( s->sp_FOG_COL_RAM, 1, ps_FOG_COL_RAM);
+
+	if (s->sp_FOG_COL_VERT!=-1)
+		glUniform3fv( s->sp_FOG_COL_VERT, 1, ps_FOG_COL_VERT);
+
+	if (s->fog_clamp_min != -1)
+		glUniform4fv(s->fog_clamp_min, 1, fog_clamp_min);
+	if (s->fog_clamp_max != -1)
+		glUniform4fv(s->fog_clamp_max, 1, fog_clamp_max);
+
+	if (s->ndcMat != -1)
+		glUniformMatrix4fv(s->ndcMat, 1, GL_FALSE, &ndcMat[0][0]);
+
+	if (s->ditherDivisor != -1)
+		glUniform4fv(s->ditherDivisor, 1, ditherDivisor);
+	resetN2UniformCache(s);
+}
+
 class VertexSource : public OpenGlSource
 {
 public:
-	VertexSource(bool gouraud, bool divPosZ) : OpenGlSource() {
+	VertexSource(bool gouraud, bool scalePos) : OpenGlSource() {
 		addConstant("pp_Gouraud", gouraud);
-		addConstant("DIV_POS_Z", divPosZ);
+		addConstant("SCALE_POS", scalePos);
 
 		addSource(VertexCompatShader);
 		addSource(GouraudSource);
@@ -790,8 +954,9 @@ public:
 		addConstant("FogClamping", s->fog_clamping);
 		addConstant("pp_TriLinear", s->trilinear);
 		addConstant("pp_Palette", s->palette);
-		addConstant("DIV_POS_Z", s->divPosZ);
+		addConstant("SCALE_POS", s->scalePos);
 		addConstant("DITHERING", s->dithering);
+		addConstant("SECACCUM", s->secAccum);
 
 		addSource(PixelCompatShader);
 		addSource(GouraudSource);
@@ -805,7 +970,7 @@ bool CompilePipelineShader(PipelineShader* s)
 	if (s->naomi2)
 		vertexShader = N2VertexSource(s->pp_Gouraud, false, s->pp_Texture).generate();
 	else
-		vertexShader = VertexSource(s->pp_Gouraud, s->divPosZ).generate();
+		vertexShader = VertexSource(s->pp_Gouraud, s->scalePos).generate();
 	FragmentShaderSource fragmentSource(s);
 
 	s->program = gl_CompileAndLink(vertexShader.c_str(), fragmentSource.generate().c_str());
@@ -863,36 +1028,42 @@ bool CompilePipelineShader(PipelineShader* s)
 	s->ditherDivisor = glGetUniformLocation(s->program, "ditherDivisor");
 	s->texSize = glGetUniformLocation(s->program, "texSize");
 
+	// Set secAccum uniform to texture slot 3
+	gu = glGetUniformLocation(s->program, "secAccum");
+	if (gu != -1)
+		glUniform1i(gu, 3);
+	s->secAccumSize = glGetUniformLocation(s->program, "secAccumSize");
+
 	if (s->naomi2)
 		initN2Uniforms(s);
-
-	ShaderUniforms.Set(s);
 
 	return true;
 }
 
-static void create_modvol_shader()
+void glCreateModVolShaders()
 {
-	if (gl.modvol_shader.program != 0)
+	auto& shader = gl.modvol_shader;
+	glUpdateModVolScale(shader);
+	if (shader.program != 0)
 		return;
-	VertexSource vertexShader(false, config::NativeDepthInterpolation);
+	VertexSource vertexShader(false, shader.scalePos);
 
 	OpenGlSource fragmentShader;
 	fragmentShader.addConstant("pp_Gouraud", 0)
-			.addConstant("DIV_POS_Z", config::NativeDepthInterpolation)
+			.addConstant("SCALE_POS", shader.scalePos)
 			.addSource(PixelCompatShader)
 			.addSource(GouraudSource)
 			.addSource(ModifierVolumeShader);
 
-	gl.modvol_shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
-	gl.modvol_shader.ndcMat = glGetUniformLocation(gl.modvol_shader.program, "ndcMat");
-	gl.modvol_shader.sp_ShaderColor = glGetUniformLocation(gl.modvol_shader.program, "sp_ShaderColor");
-	gl.modvol_shader.depth_scale = glGetUniformLocation(gl.modvol_shader.program, "depth_scale");
+	shader.program = gl_CompileAndLink(vertexShader.generate().c_str(), fragmentShader.generate().c_str());
+	shader.ndcMat = glGetUniformLocation(shader.program, "ndcMat");
+	shader.sp_ShaderColor = glGetUniformLocation(shader.program, "sp_ShaderColor");
+	shader.depth_scale = glGetUniformLocation(shader.program, "depth_scale");
 
-	if (gl.gl_major >= 3)
+	if (gl.gl_major >= 3 && gl.n2ModVolShader.program == 0)
 	{
 		N2VertexSource n2vertexShader(false, true, false);
-		fragmentShader.setConstant("DIV_POS_Z", false);
+		fragmentShader.setConstant("SCALE_POS", false);
 		gl.n2ModVolShader.program = gl_CompileAndLink(n2vertexShader.generate().c_str(), fragmentShader.generate().c_str());
 		gl.n2ModVolShader.ndcMat = glGetUniformLocation(gl.n2ModVolShader.program, "ndcMat");
 		gl.n2ModVolShader.sp_ShaderColor = glGetUniformLocation(gl.n2ModVolShader.program, "sp_ShaderColor");
@@ -993,6 +1164,7 @@ bool OpenGLRenderer::Init()
 	updateFogTable = true;
 	TextureCacheData::SetDirectXColorOrder(false);
 	TextureCacheData::setUploadToGPUFlavor();
+	custom_texture.setCapabilities(TextureCacheData::getCustomTextureCapabilities());
 
 	return true;
 }
@@ -1003,14 +1175,14 @@ static void updateFogTexture(u8 *fog_table, GLenum texture_slot, GLint fog_image
 	if (fogTextureId == 0)
 	{
 		fogTextureId = glcache.GenTexture();
-		glcache.BindTexture(GL_TEXTURE_2D, fogTextureId);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_2D, fogTextureId);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	}
 	else {
-		glcache.BindTexture(GL_TEXTURE_2D, fogTextureId);
+		glBindTexture(GL_TEXTURE_2D, fogTextureId);
 	}
 
 	u8 temp_tex_buffer[256];
@@ -1034,14 +1206,14 @@ static void updatePaletteTexture(GLenum texture_slot)
 	if (paletteTextureId == 0)
 	{
 		paletteTextureId = glcache.GenTexture();
-		glcache.BindTexture(GL_TEXTURE_2D, paletteTextureId);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_2D, paletteTextureId);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	}
 	else {
-		glcache.BindTexture(GL_TEXTURE_2D, paletteTextureId);
+		glBindTexture(GL_TEXTURE_2D, paletteTextureId);
 	}
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -1134,9 +1306,9 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	gl.rendContext->fog_clamp_min.getRGBAColor(ShaderUniforms.fog_clamp_min);
 	gl.rendContext->fog_clamp_max.getRGBAColor(ShaderUniforms.fog_clamp_max);
 	
-	if (config::ModifierVolumes)
+	if (config::ModifierVolumes || config::TranslucentPolygonDepthMask)
 	{
-		create_modvol_shader();
+		glCreateModVolShaders();
 		glcache.UseProgram(gl.modvol_shader.program);
 		if (gl.modvol_shader.depth_scale != -1)
 			glUniform4fv(gl.modvol_shader.depth_scale, 1, ShaderUniforms.depth_coefs);
@@ -1177,13 +1349,8 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	{
 		ShaderUniforms.dithering = false;
 	}
+	ShaderUniforms.serialId++;
 
-	for (auto& it : gl.shaders)
-	{
-		glcache.UseProgram(it.second.program);
-		ShaderUniforms.Set(&it.second);
-		resetN2UniformCache(&it.second);
-	}
 #ifndef GLES2
 	if (gl.prim_restart_fixed_supported)
 		glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
@@ -1195,10 +1362,8 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 #endif
 #endif
 	//setup render target first
-	if (is_rtt)
-	{
-		if (BindRTT() == 0)
-			return false;
+	if (is_rtt) {
+		outputFB = BindRTT();
 	}
 	else
 	{
@@ -1206,21 +1371,22 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		this->height = height;
 		getVideoShift(gl.ofbo.shiftX, gl.ofbo.shiftY);
 #ifdef LIBRETRO
-		if (config::EmulateFramebuffer)
-		{
-			if (init_output_framebuffer(width, height) == 0)
-				return false;
+		if (config::EmulateFramebuffer) {
+			outputFB = init_output_framebuffer(width, height);
 		}
 		else
 		{
-			glBindFramebuffer(GL_FRAMEBUFFER, postProcessor.getFramebuffer(width, height));
+			outputFB = postProcessor.getFramebuffer(width, height);
+			if (outputFB != nullptr)
+				outputFB->bind();
 			glViewport(0, 0, width, height);
 		}
 #else
-		if (init_output_framebuffer(width, height) == 0)
-			return false;
+		outputFB = init_output_framebuffer(width, height);
 #endif
 	}
+	if (outputFB == nullptr)
+		return false;
 
 	//Color is cleared by the background plane
 
@@ -1273,7 +1439,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		glcache.Enable(GL_SCISSOR_TEST);
 	}
 
-	DrawStrips();
+	drawStrips();
 #ifdef LIBRETRO
 	if (!is_rtt && !config::EmulateFramebuffer)
 		postProcessor.render(glsm_get_current_framebuffer());
@@ -1324,7 +1490,20 @@ void OpenGLRenderer::initVideoRoutingFrameBuffer()
 void OpenGLRenderer::Term()
 {
 	TexCache.Clear();
+	clearGpuPreloadedTextures();
 	gles_term();
+}
+
+void OpenGLRenderer::processCustomTexturePreloads()
+{
+	custom_texture.processGpuPreloads([this](u32 hash,
+			const PreparedCustomTexture& texture) {
+		GpuPreloadedTexture::Ptr gpuTexture = TextureCacheData::createGpuPreloadedTexture(texture);
+		if (!gpuTexture)
+			return false;
+		addGpuPreloadedTexture(hash, std::move(gpuTexture));
+		return true;
+	});
 }
 
 bool OpenGLRenderer::Render()

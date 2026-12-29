@@ -202,12 +202,9 @@ public:
 	{
 		if (deser.version() < Deserializer::V49)
 		{
-			if (deser.version() >= Deserializer::V22)
-			{
-				deser.skip<int>();	// beepOn
-				deser.skip<int>();	// beepPeriod
-				deser.skip<int>();	// beepCounter
-			}
+			deser.skip<int>();	// beepOn
+			deser.skip<int>();	// beepPeriod
+			deser.skip<int>();	// beepCounter
 			init();
 		}
 		else
@@ -1099,13 +1096,8 @@ void ChannelEx::StepDecodeSample(u32 CA)
 	case ADPCM_STREAM:
 		{
 			u8 ad1 = readAicaRam<u8>(SA + (CA >> 1));
-			u8 ad2 = readAicaRam<u8>(SA + (next_addr >> 1));
-
 			ad1 >>= (CA & 1) * 4;
-			ad2 >>= (next_addr & 1) * 4;
-
 			ad1 &= 0xF;
-			ad2 &= 0xF;
 
 			s32 q = adpcm.last_quant;
 			if (CA == loop.LSA)
@@ -1126,6 +1118,9 @@ void ChannelEx::StepDecodeSample(u32 CA)
 			adpcm.last_quant = q;
 			if constexpr (Last)
 			{
+				u8 ad2 = readAicaRam<u8>(SA + (next_addr >> 1));
+				ad2 >>= (next_addr & 1) * 4;
+				ad2 &= 0xF;
 				SampleType prev = s0;
 				if (PCMS == ADPCM && next_addr == loop.LSA && adpcm.in_loop)
 				{
@@ -1721,16 +1716,13 @@ void deserialize(Deserializer& deser)
 	deser >> cdda_sector;
 	deser >> cdda_index;
 	midiSendBuffer.clear();
-	if (deser.version() >= Deserializer::V28)
+	u32 size;
+	deser >> size;
+	for (u32 i = 0; i < size; i++)
 	{
-		u32 size;
-		deser >> size;
-		for (u32 i = 0; i < size; i++)
-		{
-			u8 b;
-			deser >> b;
-			midiSendBuffer.push_back(b);
-		}
+		u8 b;
+		deser >> b;
+		midiSendBuffer.push_back(b);
 	}
 }
 

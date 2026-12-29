@@ -15,7 +15,9 @@
 #include "imgread/common.h"
 #include "serialize.h"
 
-int gdrom_schid;
+int gdrom_schid = -1;
+static int statusSchid = -1;
+static int nextStatus = -1;
 
 //Sense: ASC - ASCQ - Key
 int sns_asc;
@@ -32,15 +34,6 @@ cdda_t cdda;
 
 static gd_states gd_state;
 static DiscType gd_disk_type;
-/*
-	GD rom reset -> GDS_WAITCMD
-
-	GDS_WAITCMD -> ATA/SPI command [Command code is on ata_command]
-	SPI Command -> GDS_WAITPACKET -> GDS_SPI_* , depending on input
-
-	GDS_SPI_READSECTOR -> Depending on features , it can do quite a few things
-*/
-static u32 data_write_mode=0;
 
 //Registers
 static u32 DriveSel;
@@ -110,10 +103,9 @@ static void gd_process_ata_cmd();
 
 void DmaBuffer::fill(read_params_t& params)
 {
-	if (!isEmpty())
+	if (!isEmpty() || params.remaining_sectors == 0)
 		return;
 	index = 0;
-	verify(params.remaining_sectors > 0);
 	u32 count = std::min(params.remaining_sectors, NSECT);
 	size = count * params.sector_type;
 
@@ -124,7 +116,7 @@ void DmaBuffer::fill(read_params_t& params)
 
 const u8 *DmaBuffer::read(u32 len)
 {
-	verify(len <= size);
+	assert(len <= size);
 	const u8 *p = &cache[index];
 	index += len;
 	size -= len;
@@ -181,27 +173,37 @@ void PioBuffer::deserialize(Deserializer& deser)
 		deser.deserialize(&_data[0], size);
 }
 
+static void cddaTransition(int state, u64 duration = 20_sh4ms, int transientState = GD_BUSY)
+{
+	SecNumber.Status = transientState;
+	nextStatus = state;
+	sh4_sched_request(statusSchid, duration);
+}
+
+static void cddaCancelTransition() {
+	sh4_sched_request(statusSchid, -1);
+}
+
 static void gd_set_state(gd_states state)
 {
-	gd_states prev=gd_state;
-	gd_state=state;
-	switch(state)
+	gd_states prev = gd_state;
+	(void)prev;
+	gd_state = state;
+	switch (state)
 	{
 		case gds_waitcmd:
-			GDStatus.DRDY=1;   // Can accept ATA command :)
+			GDStatus.DRDY=1;   // Can accept ATA command
 			GDStatus.BSY=0;    // Does not access command block
 			break;
 
 		case gds_procata:
-			//verify(prev==gds_waitcmd);    // Validate the previous command ;)
-
 			GDStatus.DRDY=0;   // Can't accept ATA command
 			GDStatus.BSY=1;    // Accessing command block to process command
 			gd_process_ata_cmd();
 			break;
 
 		case gds_waitpacket:
-			verify(prev==gds_procata); // Validate the previous command ;)
+			assert(prev == gds_procata); // Validate the previous command
 
 			// Prepare for packet command
 			packet_cmd.index=0;
@@ -219,7 +221,7 @@ static void gd_set_state(gd_states state)
 			break;
 
 		case gds_procpacket:
-			verify(prev==gds_waitpacket); // Validate the previous state ;)
+			assert(prev == gds_waitpacket); // Validate the previous state
 
 			GDStatus.DRQ=0;     // Can't accept ATA command
 			GDStatus.BSY=1;     // Accessing command block to process command
@@ -260,6 +262,9 @@ static void gd_set_state(gd_states state)
 				if (sector_count > maxSectors) {
 					sector_count = maxSectors;
 					next_state = gds_readsector_pio;
+				}
+				else {
+					cddaTransition(GD_PAUSE, 67_sh4ms, GD_PLAY);
 				}
 
 				u16 *buffer = pio_buff.fill(sector_count * read_params.sector_type);
@@ -349,6 +354,7 @@ void gd_setdisc()
 
 	gd_disk_type = newd;
 	SecNumber.DiscFormat = gd_disk_type >> 4;
+	cddaCancelTransition();
 }
 
 static void gd_reset()
@@ -383,7 +389,7 @@ static void gd_disc_change()
 static void gd_spi_pio_end(const u8* buffer, u32 len, gd_states next_state)
 {
 	if (buffer != nullptr) {
-		verify(len < 0xFFFF);	// TODO shouldn't this be <= 0xFFFF ?
+		assert(len <= PioBuffer::Capacity);
 		memcpy(pio_buff.fill(len), buffer, len);
 	}
 	pio_buff.next_state = next_state;
@@ -394,7 +400,7 @@ static void gd_spi_pio_end(const u8* buffer, u32 len, gd_states next_state)
 }
 static void gd_spi_pio_read_end(u32 len, gd_states next_state)
 {
-	verify(len < 0xFFFF);		// TODO see above
+	assert(len <= PioBuffer::Capacity);
 	pio_buff.resetSize(len);
 	pio_buff.next_state = next_state;
 
@@ -444,6 +450,7 @@ static void gd_process_ata_cmd()
 			Error.full = 1;
 			sns_key = 0;
 			SecNumber.Status = GD_PAUSE;
+			cddaCancelTransition();
 			IntReason.full = 1;
 			// DC Checker expects these values
 			ByteCount.low = 0x14;
@@ -587,6 +594,33 @@ static void encodeSubcode(u8 *buffer, u8 data)
 	buffer[7] = (data & 0x01) ? 0x40 : 0;
 }
 
+// Media catalog number: 13 digits
+static bool isValidCatalog(const std::string& catalog)
+{
+	if (catalog.length() != 13)
+		return false;
+	for (char c : catalog)
+		if (c < '0' || c > '9')
+			return false;
+	return true;
+}
+
+// ISRC: 5 alphanumeric characters (country and owner codes) followed by 7 digits
+static bool isValidIsrc(const std::string& isrc)
+{
+	if (isrc.length() != 12)
+		return false;
+	for (size_t i = 0; i < isrc.length(); i++)
+	{
+		const char c = isrc[i];
+		const bool digit = c >= '0' && c <= '9';
+		const bool letter = c >= 'A' && c <= 'Z';
+		if (!digit && (i >= 5 || !letter))
+			return false;
+	}
+	return true;
+}
+
 u32 gd_get_subcode(u32 format, u32 fad, u8 *subc_info)
 {
 	subc_info[0] = 0;
@@ -685,6 +719,8 @@ u32 gd_get_subcode(u32 format, u32 fad, u8 *subc_info)
 
 	case 2:	// Media catalog number (UPC/bar code)
 		{
+			const std::string catalog = libGDR_GetDiskCatalog();
+			const bool validCatalog = isValidCatalog(catalog);
 			//2 DATA Length MSB (0 = 0h)
 			subc_info[2] = 0;
 			//3 DATA Length LSB (24 = 18h)
@@ -696,13 +732,47 @@ u32 gd_get_subcode(u32 format, u32 fad, u8 *subc_info)
 			subc_info[6] = 0;
 			subc_info[7] = 0;
 			//8 MCVal (bit 7)
-			subc_info[8] = 0;	// not valid
+			subc_info[8] = validCatalog ? 0x80 : 0;
 			//9-21 Media catalog number
-			memcpy(&subc_info[9], "0000000000000", 13);
+			memcpy(&subc_info[9], validCatalog ? catalog.c_str() : "0000000000000", 13);
 			//22-23 reserved
 			subc_info[22] = 0;
 			subc_info[23] = 0;
 			DEBUG_LOG(GDROM, "gd_get_subcode: format 2 (Media catalog number). audio %x", subc_info[1]);
+		}
+		break;
+
+	case 3:	// ISRC
+		{
+			u32 curFad = cdda.status == cdda_t::Playing || cdda.status == cdda_t::Paused ? cdda.CurrAddr.FAD : fad;
+			u32 elapsed;
+			const std::string isrc = libGDR_GetTrackIsrc(libGDR_GetTrackNumber(curFad, elapsed));
+			const bool validIsrc = isValidIsrc(isrc);
+			//2 DATA Length MSB (0 = 0h)
+			subc_info[2] = 0;
+			//3 DATA Length LSB (24 = 18h)
+			subc_info[3] = 0x18;
+			//4 Format Code
+			subc_info[4] = 3;
+			//5-7 reserved
+			subc_info[5] = 0;
+			subc_info[6] = 0;
+			subc_info[7] = 0;
+			//8 TCVal (bit 7)
+			subc_info[8] = validIsrc ? 0x80 : 0;
+			//9-13 I1-I5 country and owner codes, using the 6-bit subcode Q encoding
+			//     ('0'-'9' = 00h-09h, 'A'-'Z' = 11h-2Ah)
+			for (int i = 0; i < 5; i++)
+				subc_info[9 + i] = validIsrc ? isrc[i] - '0' : 0;
+			//14-20 I6-I12 year and serial number in bits 3-0. Bits 5-4 are always set,
+			//      even when there's no ISRC.
+			for (int i = 5; i < 12; i++)
+				subc_info[9 + i] = 0x30 | (validIsrc ? isrc[i] - '0' : 0);
+			//21-23 reserved
+			subc_info[21] = 0;
+			subc_info[22] = 0;
+			subc_info[23] = 0;
+			DEBUG_LOG(GDROM, "gd_get_subcode: format 3 (ISRC). audio %x", subc_info[1]);
 		}
 		break;
 	}
@@ -753,7 +823,6 @@ static void gd_process_spi_cmd()
 		{
 #define readcmd packet_cmd.GDReadBlock
 
-			cdda.status = cdda_t::NoInfo;
 			u32 sector_type = 2048;
 			if (readcmd.head == 1 && readcmd.subh == 1 && readcmd.data == 1 && readcmd.expdtype == 3 && readcmd.other == 0)
 				sector_type = 2340;
@@ -771,6 +840,18 @@ static void gd_process_spi_cmd()
 			read_params.sector_type = sector_type;//yeah i know , not really many types supported...
 
 			printf_spicmd("SPI_CD_READ - Sector=%d Size=%d/%d DMA=%d",read_params.start_sector,read_params.remaining_sectors,read_params.sector_type,Features.CDRead.DMA);
+			if (read_params.remaining_sectors == 0)
+			{
+				GDStatus.CHECK = 1;
+				sns_key = 5;	// Illegal request
+				sns_asc = 0x26;	// Invalid parameter was detected
+				sns_ascq = 0;
+				gd_set_state(gds_procpacketdone);
+				break;
+			}
+			SecNumber.Status = GD_PLAY;
+			cdda.status = cdda_t::NoInfo;
+			cddaCancelTransition();
 			if (Features.CDRead.DMA == 1) {
 				pio_buff.clear();
 				gd_set_state(gds_readsector_dma);
@@ -869,9 +950,14 @@ static void gd_process_spi_cmd()
 			//9 0   0   0   0   0   0   0   0
 			stat[9] = 0;
 
-			
-			verify(packet_cmd.data_8[2] + packet_cmd.data_8[4] < 11);
-			gd_spi_pio_end(&stat[packet_cmd.data_8[2]], packet_cmd.data_8[4]);
+			const u8 offset = packet_cmd.data_8[2];
+			if (offset >= sizeof(stat)) {
+				gd_spi_pio_end(nullptr, 0);
+			}
+			else {
+				const u8 len = std::min<u8>(packet_cmd.data_8[4], sizeof(stat) - offset);
+				gd_spi_pio_end(&stat[offset], len);
+			}
 		}
 		break;
 
@@ -915,7 +1001,6 @@ static void gd_process_spi_cmd()
 	case SPI_CD_PLAY:
 		{
 			const u32 param_type = packet_cmd.data_8[1] & 7;
-			printf_spicmd("SPI_CD_PLAY param_type=%d", param_type);
 
 			if (param_type == 1 || param_type == 2)
 			{
@@ -931,30 +1016,24 @@ static void gd_process_spi_cmd()
 					cdda.EndAddr.FAD = ses_inf[3] << 16 | ses_inf[4] << 8 | ses_inf[5];
 				}
 				cdda.repeats = packet_cmd.data_8[6] & 0xF;
-				cdda.status = cdda_t::Playing;
-				SecNumber.Status = GD_PLAY;
-
-				GDStatus.DSC = 1;
+				printf_spicmd("SPI_CD_PLAY %d -> %d repeat %d", cdda.CurrAddr.FAD, cdda.EndAddr.FAD, cdda.repeats);
+				cddaTransition(GD_PLAY, 5_sh4ms, SecNumber.Status);
 			}
 			else if (param_type == 7)
 			{
+				printf_spicmd("SPI_CD_PLAY pause");
 				if (cdda.status == cdda_t::Paused)
 				{
 					// Resume from previous pos unless we're at the end
 					if (cdda.CurrAddr.FAD > cdda.EndAddr.FAD)
-					{
-						cdda.status = cdda_t::Terminated;
-						SecNumber.Status = GD_STANDBY;
-					}
+						cddaTransition(GD_STANDBY);
 					else
-					{
-						cdda.status = cdda_t::Playing;
-						SecNumber.Status = GD_PLAY;
-					}
+						cddaTransition(GD_PLAY);
 				}
 			}
-			else
+			else {
 				die("SPI_CD_PLAY: unknown parameter");
+			}
 
 			DEBUG_LOG(GDROM, "CDDA StartAddr=%d EndAddr=%d repeats=%d status=%d CurrAddr=%d",cdda.StartAddr.FAD,
 					cdda.EndAddr.FAD, cdda.repeats, cdda.status, cdda.CurrAddr.FAD);
@@ -968,42 +1047,30 @@ static void gd_process_spi_cmd()
 			const u32 param_type = packet_cmd.data_8[1] & 7;
 			printf_spicmd("SPI_CD_SEEK param_type=%d", param_type);
 
-			SecNumber.Status = GD_PAUSE;
-			if (cdda.status == cdda_t::Playing)
-				cdda.status = cdda_t::Paused;
-
 			if (param_type == 1 || param_type == 2)
 			{
 				bool min_sec_frame = param_type == 2;
 				cdda.StartAddr.FAD = cdda.CurrAddr.FAD = GetFAD(&packet_cmd.data_8[2], min_sec_frame);
-#ifdef STRICT_MODE
-				SecNumber.Status = GD_SEEK;
 				GDStatus.DSC = 0;
-				sh4_sched_request(gdrom_schid, SH4_MAIN_CLOCK / 50);	// 20 ms
-#else
-				GDStatus.DSC = 1;
-#endif
+				cddaTransition(GD_PAUSE, 20_sh4ms, GD_SEEK);
 			}
 			else if (param_type == 3)
 			{
 				//stop audio , goto home
 				cdda.StartAddr.FAD = cdda.CurrAddr.FAD = 150;
-				cdda.status = cdda_t::NoInfo;
-#ifdef STRICT_MODE
-				SecNumber.Status = GD_BUSY;
 				GDStatus.DSC = 0;
-				sh4_sched_request(gdrom_schid, SH4_MAIN_CLOCK / 50);	// 20 ms
-#else
-				SecNumber.Status = GD_STANDBY;
-				GDStatus.DSC = 1;
-#endif
+				cddaTransition(GD_STANDBY, 5_sh4ms);
 			}
 			else if (param_type == 4)
 			{
 				//pause audio -- nothing more
+				SecNumber.Status = GD_PAUSE;
+				cdda.status = cdda_t::Paused;
+				cddaCancelTransition();
 			}
-			else
+			else {
 				die("SPI_CD_SEEK  : not known parameter..");
+			}
 
 			DEBUG_LOG(GDROM, "CDDA StartAddr=%d EndAddr=%d repeats=%d status=%d CurrAddr=%d",cdda.StartAddr.FAD,
 					cdda.EndAddr.FAD, cdda.repeats, cdda.status, cdda.CurrAddr.FAD);
@@ -1021,7 +1088,7 @@ static void gd_process_spi_cmd()
 
 	case SPI_GET_SCD:
 		{
-			printf_spicmd("SPI_GET_SCD");
+			printf_spicmd("SPI_GET_SCD %d", packet_cmd.data_8[1] & 0xF);
 
 			const u32 format = packet_cmd.data_8[1] & 0xF;
 			const u32 alloc_len = (packet_cmd.data_8[3] << 8) | packet_cmd.data_8[4];
@@ -1083,8 +1150,8 @@ u32 ReadMem_gdrom(u32 Addr, u32 sz)
 				ByteCount.full -= sizeof(u16);
 				if (pio_buff.atEnd())
 				{
-					verify(pio_buff.next_state != gds_pio_send_data);
-					//end of pio transfer !
+					assert(pio_buff.next_state != gds_pio_send_data);
+					//end of pio transfer
 					gd_set_state(pio_buff.next_state);
 				}
 				return rv;
@@ -1152,7 +1219,7 @@ void WriteMem_gdrom(u32 Addr, u32 data, u32 sz)
 				pio_buff.write((u16)data);
 				if (pio_buff.atEnd())
 				{
-					verify(pio_buff.next_state != gds_pio_get_data);
+					assert(pio_buff.next_state != gds_pio_get_data);
 					gd_set_state(pio_buff.next_state);
 				}
 			}
@@ -1198,7 +1265,7 @@ void WriteMem_gdrom(u32 Addr, u32 data, u32 sz)
 		else if ((DriveSel & 0x10) == 0)
 		{
 			if (data != ATA_NOP && data != ATA_SOFT_RESET)
-				verify(gd_state == gds_waitcmd);
+				assert(gd_state == gds_waitcmd);
 			ata_command = (u8)data;
 			gd_set_state(gds_procata);
 		}
@@ -1231,30 +1298,16 @@ static int getGDROMTicks()
 		return 0;
 }
 
-//is this needed ?
 static int GDRomschd(int tag, int cycles, int jitter, void *arg)
 {
-	if (SecNumber.Status == GD_SEEK)
-	{
-		SecNumber.Status = GD_PAUSE;
-		GDStatus.DSC = 1;
-	}
-	else if (SecNumber.Status == GD_BUSY)
-	{
-		SecNumber.Status = GD_STANDBY;
-		GDStatus.DSC = 1;
-	}
 	if (!(SB_GDST & 1) || !(SB_GDEN & 1) || (dma_buff.isEmpty() && read_params.remaining_sectors == 0))
 		return 0;
 
 	u32 src = SB_GDSTARD;
-	u32 len = (SB_GDLEN == 0 ? 0x02000000 : SB_GDLEN) - SB_GDLEND;
+	u32 len = (SB_GDLEN == 0 ? 0x02000000 : (SB_GDLEN & ~0x1f)) - SB_GDLEND;
 	
-	if(SB_GDLEN & 0x1F) 
-	{
-		die("\n!\tGDROM: SB_GDLEN has invalid size !\n");
-		return 0;
-	}
+	if ((SB_GDLEN & 0x1F) != 0 && SB_GDLEND == 0)
+		WARN_LOG(GDROM, "SB_GDLEN has invalid size: %x", SB_GDLEN);
 
 	//if we don't have any more sectors to read
 	if (read_params.remaining_sectors == 0)
@@ -1264,15 +1317,10 @@ static int GDRomschd(int tag, int cycles, int jitter, void *arg)
 	len = std::min(len, (u32)10240);
 	// do we need to do this for GDROM DMA?
 	if (0x8201 != (DMAC_DMAOR.full & DMAOR_MASK))
-	{
 		INFO_LOG(GDROM, "GDROM: DMAOR has invalid settings (%X)", DMAC_DMAOR.full);
-		//return;
-	}
 
-	if(len == 0)
-	{
+	if (len == 0)
 		INFO_LOG(GDROM, "GDROM: Len: %X, Abnormal Termination !", len);
-	}
 
 	u32 len_backup = len;
 	if(1 == SB_GDDIR) 
@@ -1302,11 +1350,31 @@ static int GDRomschd(int tag, int cycles, int jitter, void *arg)
 		asic_RaiseInterrupt(holly_GDROM_DMA);
 	}
 	// Read ALL sectors and all buffer
-	if (read_params.remaining_sectors == 0 && dma_buff.isEmpty())
-		//verify(!SB_GDST&1) -> dc can do multi read dma
+	if (read_params.remaining_sectors == 0 && dma_buff.isEmpty()) {
 		gd_set_state(gds_procpacketdone);
+		cddaTransition(GD_PAUSE, 67_sh4ms, GD_PLAY);
+	}
 
 	return getGDROMTicks();
+}
+
+static int statusSched(int tag, int cycles, int jitter, void *arg)
+{
+	if (nextStatus != -1)
+	{
+		GDStatus.DSC = 1;
+		int prevCddaStatus = cdda.status;
+		if (nextStatus == GD_PAUSE && cdda.status == cdda_t::Playing)
+			cdda.status = cdda_t::Paused;
+		else if (nextStatus == GD_STANDBY)
+			cdda.status = cdda_t::Terminated;
+		else if (nextStatus == GD_PLAY)
+			cdda.status = cdda_t::Playing;
+		DEBUG_LOG(GDROM, "statusSched: Status %d -> %d, cdda status %d -> %d", SecNumber.Status, nextStatus, prevCddaStatus, cdda.status);
+		SecNumber.Status = nextStatus;
+		nextStatus = -1;
+	}
+	return 0;
 }
 
 //DMA Start
@@ -1350,34 +1418,35 @@ static void GDROM_DmaEnable(u32 addr, u32 data)
 void gdrom_reg_Init()
 {
 	gdrom_schid = sh4_sched_register(0, &GDRomschd);
-	gd_disc_change();
+	statusSchid = sh4_sched_register(0, &statusSched);
+
+	hollyRegs.setWriteHandler<SB_GDST_addr>(GDROM_DmaStart);
+	hollyRegs.setWriteHandler<SB_GDEN_addr>(GDROM_DmaEnable);
+
+	// set default hardware information
+	memset(&GD_HardwareInfo, 0, sizeof(GD_HardwareInfo));
+	GD_HardwareInfo.speed = 0x0;
+	GD_HardwareInfo.standby_hi = 0x00;
+	GD_HardwareInfo.standby_lo = 0xb4;
+	GD_HardwareInfo.read_flags = 0x19;
+	GD_HardwareInfo.read_retry = 0x08;
+	memcpy(GD_HardwareInfo.drive_info, "SE      ", sizeof(GD_HardwareInfo.drive_info));
+	memcpy(GD_HardwareInfo.system_version, "Rev 6.43", sizeof(GD_HardwareInfo.system_version));
+	memcpy(GD_HardwareInfo.system_date, "990408", sizeof(GD_HardwareInfo.system_date));
+	gdr::termDrive();
+	gdrom_reg_Reset();
 }
 
 void gdrom_reg_Term()
 {
 	sh4_sched_unregister(gdrom_schid);
 	gdrom_schid = -1;
+	sh4_sched_unregister(statusSchid);
+	statusSchid = -1;
 }
 
-void gdrom_reg_Reset(bool hard)
+void gdrom_reg_Reset()
 {
-	if (hard)
-	{
-		hollyRegs.setWriteHandler<SB_GDST_addr>(GDROM_DmaStart);
-		hollyRegs.setWriteHandler<SB_GDEN_addr>(GDROM_DmaEnable);
-
-		// set default hardware information
-		memset(&GD_HardwareInfo, 0, sizeof(GD_HardwareInfo));
-		GD_HardwareInfo.speed = 0x0;
-		GD_HardwareInfo.standby_hi = 0x00;
-		GD_HardwareInfo.standby_lo = 0xb4;
-		GD_HardwareInfo.read_flags = 0x19;
-		GD_HardwareInfo.read_retry = 0x08;
-		memcpy(GD_HardwareInfo.drive_info, "SE      ", sizeof(GD_HardwareInfo.drive_info));
-		memcpy(GD_HardwareInfo.system_version, "Rev 6.43", sizeof(GD_HardwareInfo.system_version));
-		memcpy(GD_HardwareInfo.system_date, "990408", sizeof(GD_HardwareInfo.system_date));
-		gdr::termDrive();
-	}
 	SB_GDST = 0;
 	SB_GDEN = 0;
 
@@ -1394,7 +1463,6 @@ void gdrom_reg_Reset(bool hard)
 	cdda = {};
 	gd_disk_type = NoDisk;
 
-	data_write_mode = 0;
 	DriveSel = 0xa0;
 	Error = {};
 	IntReason = {};
@@ -1427,7 +1495,6 @@ void serialize(Serializer& ser)
 	ser << cdda;
 	ser << gd_state;
 	ser << gd_disk_type;
-	ser << data_write_mode;
 	ser << DriveSel;
 	ser << Error;
 
@@ -1437,6 +1504,8 @@ void serialize(Serializer& ser)
 	ser << SecNumber;
 	ser << GDStatus;
 	ser << ByteCount;
+	sh4_sched_serialize(ser, gdrom_schid);
+	sh4_sched_serialize(ser, statusSchid);
 }
 
 void deserialize(Deserializer& deser)
@@ -1450,20 +1519,14 @@ void deserialize(Deserializer& deser)
 	deser >> packet_cmd;
 	deser >> set_mode_offset;
 	deser >> read_params;
-	if (deser.version() >= Deserializer::V17) {
-		dma_buff.deserialize(deser);
-	}
-	else {
-		deser >> packet_cmd;
-		dma_buff.clear();
-	}
+	dma_buff.deserialize(deser);
 	pio_buff.deserialize(deser);
 	deser.skip<u32>(Deserializer::V44); // set_mode_offset (repeat)
 	deser >> ata_command;
 	deser >> cdda;
 	deser >> gd_state;
 	deser >> gd_disk_type;
-	deser >> data_write_mode;
+	deser.skip<u32>(Deserializer::V62); // data_write_mode
 	deser >> DriveSel;
 	deser >> Error;
 
@@ -1473,6 +1536,10 @@ void deserialize(Deserializer& deser)
 	deser >> SecNumber;
 	deser >> GDStatus;
 	deser >> ByteCount;
+	if (deser.version() >= Deserializer::V62) {
+		sh4_sched_deserialize(deser, gdrom_schid);
+		sh4_sched_deserialize(deser, statusSchid);
+	}
 }
 
 }

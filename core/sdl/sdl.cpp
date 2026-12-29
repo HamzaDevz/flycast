@@ -9,6 +9,9 @@
 #if defined(USE_VULKAN)
 #include <SDL_vulkan.h>
 #endif
+#if defined(USE_METAL)
+#include <SDL_metal.h>
+#endif
 #endif
 #include "hw/maple/maple_devs.h"
 #include "sdl_gamepad.h"
@@ -38,6 +41,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <memory>
+#include <optional>
 
 static SDL_Window* window = NULL;
 static u32 windowFlags;
@@ -55,6 +60,7 @@ static bool mouseCaptured;
 static std::string clipboardText;
 static std::string barcode;
 static u64 lastBarcodeTime;
+static std::optional<std::string> pendingGamePath;
 
 static KeyboardLayout detectKeyboardLayout();
 static bool handleBarcodeScanner(const SDL_Event& event);
@@ -292,6 +298,7 @@ void input_sdl_init()
 
 void input_sdl_quit()
 {
+	pendingGamePath.reset();
 	EventManager::unlisten(Event::Terminate, emuEventCallback);
 	EventManager::unlisten(Event::Pause, emuEventCallback);
 	EventManager::unlisten(Event::Resume, emuEventCallback);
@@ -352,6 +359,18 @@ bool sdl_queue_open_file(const char *path)
 	return true;
 }
 
+// Input is also polled from Maple DMA in unthreaded mode. Defer game changes
+// until the outer UI loop, after the emulation call stack has unwound.
+void sdl_start_pending_game()
+{
+	if (pendingGamePath)
+	{
+		std::string path = std::move(*pendingGamePath);
+		pendingGamePath.reset();
+		gui_start_game(path);
+	}
+}
+
 void input_sdl_handle()
 {
 	SDLGamepad::UpdateRumble();
@@ -361,7 +380,8 @@ void input_sdl_handle()
 	{
 		if (event.type == openFileEventType())
 		{
-			gui_start_game((const char *)event.user.data1);
+			if (!pendingGamePath)
+				pendingGamePath = (const char *)event.user.data1;
 			SDL_free(event.user.data1);
 			continue;
 		}
@@ -605,7 +625,8 @@ void input_sdl_handle()
 				break;
 
 			case SDL_DROPFILE:
-				gui_start_game(event.drop.file);
+				if (!pendingGamePath)
+					pendingGamePath = event.drop.file;
 				SDL_free(event.drop.file);
 				break;
 
@@ -655,16 +676,22 @@ void sdlReceiveSlaveKeyboardEvent(u16 scancode, bool pressed)
 	{
 		u32 flags = SDL_GetWindowFlags(window);
 		if ((flags & SDL_WINDOW_INPUT_FOCUS) == 0)
-		{
 			SDL_SetWindowInputFocus(window);
-			// Doesn't raise the window on linux but shows a popup "Flycast is ready"
-			// Likely to be the same on other platforms for security reasons.
-			SDL_RaiseWindow(window);
-		}
 	}
 }
 
 static float hdpiScaling = 1.f;
+
+static void setRefreshRate(int refreshRate)
+{
+	if (refreshRate < 60)
+		settings.display.refreshRate = 60.f;
+	else if (refreshRate % 10 == 9)
+		// Fix Windows reporting 59 Hz or 119 Hz
+		settings.display.refreshRate = refreshRate + 1;
+	else
+		settings.display.refreshRate = refreshRate;
+}
 
 bool sdl_update_display_metrics(SDL_Window *window, u32 windowFlags)
 {
@@ -685,6 +712,11 @@ bool sdl_update_display_metrics(SDL_Window *window, u32 windowFlags)
 		SDL_GL_GetDrawableSize(window, &settings.display.width, &settings.display.height);
 	else
 #endif
+#ifdef USE_METAL
+	if (windowFlags & SDL_WINDOW_METAL)
+		SDL_Metal_GetDrawableSize(window, &settings.display.width, &settings.display.height);
+	else
+#endif
 	{
 		settings.display.width = windowWidth;
 		settings.display.height = windowHeight;
@@ -702,6 +734,9 @@ bool sdl_update_display_metrics(SDL_Window *window, u32 windowFlags)
 		float hdpi, vdpi;
 		if (SDL_GetDisplayDPI(displayIndex, nullptr, &hdpi, &vdpi) == 0)
 			settings.display.dpi = roundf(std::max(hdpi, vdpi));
+		SDL_DisplayMode mode;
+		if (SDL_GetDesktopDisplayMode(displayIndex, &mode) == 0)
+			setRefreshRate(mode.refresh_rate);
 	}
 	else {
 		WARN_LOG(RENDERER, "Cannot get the window display index: %s", SDL_GetError());
@@ -940,13 +975,7 @@ bool sdl_recreate_window(u32 flags)
 		if (SDL_GetDesktopDisplayMode(displayIndex, &mode) == 0)
 		{
 			NOTICE_LOG(RENDERER, "Monitor refresh rate: %d Hz (%d x %d)", mode.refresh_rate, mode.w, mode.h);
-			if (mode.refresh_rate < 60)
-				settings.display.refreshRate = 60.f;
-			else if (mode.refresh_rate % 10 == 9)
-				// Fix Windows reporting 59 Hz or 119 Hz
-				settings.display.refreshRate = mode.refresh_rate + 1;
-			else
-				settings.display.refreshRate = mode.refresh_rate;
+			setRefreshRate(mode.refresh_rate);
 			if (flags & SDL_WINDOW_FULLSCREEN)
 			{
 				settings.display.width = mode.w;

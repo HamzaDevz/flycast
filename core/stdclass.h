@@ -12,17 +12,26 @@
 #include <functional>
 #include <type_traits>
 #include <cassert>
-#include <time.h>
+#include <ctime>
 
 #if defined(__ANDROID__)
 #undef PAGE_MASK
 #endif
-#if defined(__ANDROID__) && (HOST_CPU == CPU_ARM64 || HOST_CPU == CPU_X64)
+#if (defined(__ANDROID__) && (HOST_CPU == CPU_ARM64 || HOST_CPU == CPU_X64)) \
+	|| (defined(__linux__) && HOST_CPU == CPU_ARM64)
 #undef PAGE_SIZE
+#undef PAGE_MASK
 extern const unsigned long PAGE_SIZE;
 #define MAX_PAGE_SIZE 16384
 #elif defined(__APPLE__) && defined(__aarch64__)
 #define PAGE_SIZE 16384
+#elif defined(__APPLE__) && defined(__x86_64__)
+// Mach headers can define PAGE_SIZE as the runtime vm_page_size variable.
+// Keep the maximum a constant for layout checks, regardless of include order.
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 4096
+#endif
+#define MAX_PAGE_SIZE 4096
 #elif !defined(PAGE_SIZE)
 #define PAGE_SIZE 4096
 #endif
@@ -103,6 +112,9 @@ public:
 
 	void zero() {
 		std::memset(data, 0, size);
+	}
+	size_t getSize() const {
+		return size;
 	}
 
 	u8& operator [](size_t i) {

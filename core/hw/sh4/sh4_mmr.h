@@ -1,6 +1,5 @@
 #pragma once
 #include "types.h"
-#include "sh4_if.h"
 #include "modules/modules.h"
 #include "modules/ccn.h"
 #include "modules/dmac.h"
@@ -10,7 +9,7 @@ void map_area7();
 void map_p4();
 
 void sh4_mmr_init();
-void sh4_mmr_reset(bool hard);
+void sh4_mmr_reset();
 void sh4_mmr_term();
 
 namespace sh4

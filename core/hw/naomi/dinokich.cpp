@@ -23,6 +23,7 @@
 #include "dinokich_card.h"
 #include "cfg/option.h"
 #include "oslib/oslib.h"
+#include "oslib/directory.h"
 #include <algorithm>
 
 namespace systemsp
@@ -385,16 +386,7 @@ DinokichCardReader::Reply DinokichCardReader::on_63(const std::vector<u8>& f) {
 void DinokichCardReader::saveCard(int slotId)
 {
     Slot& slot = slots_[slotId];
-	FILE *f = nowide::fopen(getCardDataPath(index + slotId).c_str(), "wb");
-	if (f != nullptr)
-	{
-		if (fwrite(slot.eeprom.data(), 1, slot.eeprom.size(), f) != slot.eeprom.size())
-			WARN_LOG(NAOMI, "Rfid card %d: truncated write", index);
-		fclose(f);
-	}
-	else {
-		WARN_LOG(NAOMI, "Card saved failed to %s", getCardDataPath(index).c_str());
-	}
+	safeFullSave(getCardDataPath(index + slotId), slot.eeprom.data(), slot.eeprom.size());
 }
 
 void DinokichCardReader::serialize(Serializer& ser) const
@@ -445,12 +437,9 @@ void DinokichCardReader::deserialize(Deserializer& deser)
 			deser.skip<u8>(); // expectedBytes
 			deser >> size;
 			deser.skip(size);
-			if (deser.version() >= Deserializer::V41)
-			{
-				deser.skip<int>(); // state
-				deser.skip<int>(); // rowCounter
-				deser.skip(128); // cardData
-			}
+			deser.skip<int>(); // state
+			deser.skip<int>(); // rowCounter
+			deser.skip(128); // cardData
 		}
 	}
 }

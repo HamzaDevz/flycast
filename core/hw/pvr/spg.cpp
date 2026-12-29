@@ -9,10 +9,6 @@
 #include "stdclass.h"
 #include <array>
 
-#ifdef TEST_AUTOMATION
-#include "input/gamepad_device.h"
-#endif
-
 //SPG emulation; Scanline/Raster beam registers & interrupts
 
 static u32 clc_pvr_scanline;
@@ -28,8 +24,8 @@ static u64 last_fps;
 constexpr int PIXEL_CLOCK = 27 * 1000 * 1000;
 static u32 Line_Cycles;
 static u32 Frame_Cycles;
-int render_end_schid;
-int vblank_schid;
+int render_end_schid = -1;
+int vblank_schid = -1;
 
 static std::array<double, 4> real_times;
 static std::array<u64, 4> cpu_cycles;
@@ -42,10 +38,17 @@ static u32 lightgun_hpos;
 static bool maple_int_pending;
 
 #ifdef LIBRETRO
-extern void retro_setfps(double fps);
+extern void retro_setfps(double fps, bool isPal);
 #endif
 
-void CalculateSync()
+double spg_getRefreshRate()
+{
+	if (Line_Cycles == 0 || pvr_numscanlines == 0)
+		return 0.0;
+	return (double)SH4_MAIN_CLOCK / ((double)Line_Cycles * (double)pvr_numscanlines);
+}
+
+static void calculateSync(bool notifyHost)
 {
 	u32 pixel_clock = PIXEL_CLOCK / (FB_R_CTRL.vclk_div ? 1 : 2);
 
@@ -64,8 +67,16 @@ void CalculateSync()
 	sh4_sched_request(vblank_schid, Line_Cycles);
 
 #ifdef LIBRETRO
-	retro_setfps((double)SH4_MAIN_CLOCK / ((double)Line_Cycles * (double)pvr_numscanlines));
+	if (notifyHost)
+		retro_setfps(spg_getRefreshRate(), SPG_CONTROL.isPAL());
+#else
+	(void)notifyHost;
 #endif
+}
+
+void CalculateSync()
+{
+	calculateSync(true);
 }
 
 static int getNextSpgInterrupt()
@@ -179,10 +190,6 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 			cpu_cycles[cpu_time_idx] = sh4_sched_now64();
 			real_times[cpu_time_idx] = now;
 
-#ifdef TEST_AUTOMATION
-			replay_input();
-#endif
-
 #if !defined(NDEBUG) || defined(DEBUGFAST)
 			vblk_cnt++;
 			if (getTimeMs() - last_fps >= 2000)
@@ -265,6 +272,7 @@ bool spg_Init()
 {
 	render_end_schid = sh4_sched_register(0, &rend_end_render);
 	vblank_schid = sh4_sched_register(0, &spg_line_sched);
+	spg_Reset();
 
 	return true;
 }
@@ -277,9 +285,12 @@ void spg_Term()
 	vblank_schid = -1;
 }
 
-void spg_Reset(bool hard)
+void spg_Reset()
 {
-	CalculateSync();
+	calculateSync(false);
+#ifdef LIBRETRO
+	retro_setfps(0.0, SPG_CONTROL.isPAL());
+#endif
 
 	SH4FastEnough = false;
 	cpu_time_idx = 0;
@@ -319,11 +330,12 @@ void spg_Serialize(Serializer& ser)
 	ser << Frame_Cycles;
 	ser << lightgun_line;
 	ser << lightgun_hpos;
+	sh4_sched_serialize(ser, vblank_schid);
+	sh4_sched_serialize(ser, render_end_schid);
 }
+
 void spg_Deserialize(Deserializer& deser)
 {
-	if (deser.version() < Deserializer::V30)
-		deser.skip<u32>(); // in_vblank
 	deser >> clc_pvr_scanline;
 	deser >> maple_int_pending;
 	deser >> pvr_numscanlines;
@@ -332,4 +344,11 @@ void spg_Deserialize(Deserializer& deser)
 	deser >> Frame_Cycles;
 	deser >> lightgun_line;
 	deser >> lightgun_hpos;
+	if (deser.version() >= Deserializer::V62) {
+		sh4_sched_deserialize(deser, vblank_schid);
+		sh4_sched_deserialize(deser, render_end_schid);
+	}
+#ifdef LIBRETRO
+	retro_setfps(spg_getRefreshRate(), SPG_CONTROL.isPAL());
+#endif
 }

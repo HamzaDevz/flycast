@@ -290,7 +290,7 @@ void DYNACALL WriteMem_P4(u32 addr,T data)
 			u32 entry = (addr >> 8) & 3;
 			ITLB[entry].Address.reg_data = data & 0xFFFFFCFF;
 			ITLB[entry].Data.V = (data >> 8) & 1;
-			ITLB_Sync(entry);
+			mmu::ITLBSync(entry);
 		}
 		return;
 
@@ -301,7 +301,7 @@ void DYNACALL WriteMem_P4(u32 addr,T data)
 				ITLB[entry].Assistance.reg_data = data & 0xf;
 			else
 				ITLB[entry].Data.reg_data=data;
-			ITLB_Sync(entry);
+			mmu::ITLBSync(entry);
 		}
 		return;
 
@@ -327,21 +327,21 @@ void DYNACALL WriteMem_P4(u32 addr,T data)
 
 			for (std::size_t i = 0; i < std::size(UTLB); i++)
 			{
-				if (mmu_match(va, UTLB[i].Address, UTLB[i].Data))
+				if (mmu::match(va, UTLB[i].Address, UTLB[i].Data))
 				{
 					UTLB[i].Data.V = ((u32)data >> 8) & 1;
 					UTLB[i].Data.D = ((u32)data >> 9) & 1;
-					UTLB_Sync(i);
+					mmu::UTLBSync(i);
 				}
 			}
 
 			for (std::size_t i = 0; i < std::size(ITLB); i++)
 			{
-				if (mmu_match(va, ITLB[i].Address, ITLB[i].Data))
+				if (mmu::match(va, ITLB[i].Address, ITLB[i].Data))
 				{
 					ITLB[i].Data.V = ((u32)data >> 8) & 1;
 					ITLB[i].Data.D = ((u32)data >> 9) & 1;
-					ITLB_Sync(i);
+					mmu::ITLBSync(i);
 				}
 			}
 		}
@@ -351,7 +351,7 @@ void DYNACALL WriteMem_P4(u32 addr,T data)
 			UTLB[entry].Address.reg_data = data & 0xFFFFFCFF;
 			UTLB[entry].Data.D = (data >> 9) & 1;
 			UTLB[entry].Data.V = (data >> 8) & 1;
-			UTLB_Sync(entry);
+			mmu::UTLBSync(entry);
 		}
 		return;
 
@@ -362,7 +362,7 @@ void DYNACALL WriteMem_P4(u32 addr,T data)
 				UTLB[entry].Assistance.reg_data = data & 0xf;
 			else
 				UTLB[entry].Data.reg_data = data;
-			UTLB_Sync(entry);
+			mmu::UTLBSync(entry);
 		}
 		return;
 
@@ -595,10 +595,10 @@ void sh4_mmr_init()
 	tmu.init();
 	ubc.init();
 
-	MMU_init();
+	mmu::init();
 }
 
-void sh4_mmr_reset(bool hard)
+void sh4_mmr_reset()
 {
 	OnChipRAM = {};
 	//Reset register values
@@ -608,18 +608,18 @@ void sh4_mmr_reset(bool hard)
 	dmac.reset();
 	intc.reset();
 	rtc.reset();
-	scif.reset(hard);
+	scif.reset();
 	sci.reset();
 	tmu.reset();
 	ubc.reset();
 
-	MMU_reset();
+	mmu::reset();
 	memset(p_sh4rcb->cntx.sq_buffer, 0, sizeof(p_sh4rcb->cntx.sq_buffer));
 }
 
 void sh4_mmr_term()
 {
-	MMU_term();
+	mmu::term();
 
 	ubc.term();
 	tmu.term();
@@ -713,16 +713,10 @@ void deserialize(Deserializer& deser)
 
 	interrupts_deserialize(deser);
 
-	if (deser.version() <= Deserializer::V31)
-		deser.skip<int>();		// do_sqw index
 	CCN_QACR_write<0>(0, CCN_QACR0.reg_data);
 	CCN_QACR_write<1>(0, CCN_QACR1.reg_data);
 
 	deser >> (*p_sh4rcb).cntx;
-	if (deser.version() >= Deserializer::V19 && deser.version() < Deserializer::V21)
-		deser.skip<u32>(); // sh4InterpCycles
-	if (deser.version() < Deserializer::V21)
-		p_sh4rcb->cntx.cycle_counter = SH4_TIMESLICE;
 
 	sh4_sched_deserialize(deser);
 	// let the serial port reschedule its callback after the scheduler has been deserialized
@@ -732,20 +726,13 @@ void deserialize(Deserializer& deser)
 void serialize2(Serializer& ser)
 {
 	tmu.serialize(ser);
-	mmu_serialize(ser);
+	mmu::serialize(ser);
 }
 
 void deserialize2(Deserializer& deser)
 {
-	if (deser.version() <= Deserializer::V32)
-	{
-		deser >> SCIF_SCFSR2;
-		deser >> SCIF_SCSCR2;
-		deser >> BSC_PDTRA;
-	}
-
 	tmu.deserialize(deser);
-	mmu_deserialize(deser);
+	mmu::deserialize(deser);
 }
 
 } //namespace sh4

@@ -22,9 +22,11 @@
 #include "cfg/option.h"
 #include "hw/aica/aica_if.h"
 #include "imgread/common.h"
+#include "imgread/isofs.h"
 #include "hw/naomi/naomi_cart.h"
 #include "reios/reios.h"
 #include "hw/sh4/modules/mmu.h"
+#include "hw/sh4/modules/modules.h"
 #include "hw/sh4/sh4_if.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
@@ -42,17 +44,32 @@
 #include "hw/pvr/pvr.h"
 #include "profiler/fc_profiler.h"
 #include "oslib/storage.h"
-#include "wsi/context.h"
-#include <chrono>
 #ifndef LIBRETRO
 #include "ui/gui.h"
 #endif
-#include "hw/sh4/sh4_interpreter.h"
-#include "hw/sh4/dyna/ngen.h"
 #include "oslib/i18n.h"
+
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <future>
+#include <mutex>
+#include <string>
+#include <utility>
 
 settings_t settings;
 constexpr char const *BIOS_TITLE = "Dreamcast BIOS";
+
+extern Disc *disc;
+
+// ISO9660 volume ID of the current disc
+static std::string getVolumeId()
+{
+	if (disc == nullptr)
+		return {};
+	IsoFs isofs(disc);
+	return isofs.getVolumeId();
+}
 
 static void loadSpecialSettings()
 {
@@ -270,7 +287,33 @@ static void loadSpecialSettings()
 				|| prod_id == "T1235M"   // Vampire Chronicle for Matching Service
 				|| prod_id == "T22901N"  // Roadsters (US)
 				|| prod_id == "T28202M"  // Shin Nihon Pro Wrestling 4
-				|| prod_id == "T9512N")) // The Grinch (US)
+				|| prod_id == "T9512N"	 // The Grinch (US)
+				|| prod_id == "51034"	 // Generator Vol.1
+				|| prod_id == "MK-51057" // Generator Vol.2
+				|| prod_id == "T15128N"	 // Coaster Works
+				|| prod_id == "T9505N"	 // ESPN-NBA 2 Night
+				|| prod_id == "T-9703N"  // NFL Blitz 2000
+				|| prod_id == "T-8106N"  // Shadow Man
+				|| prod_id == "T15106N"	 // Slave Zero
+				|| prod_id == "T40402N"	 // Tom Clancy's Rainbow Six - Rouge Spear
+				|| prod_id == "T15125N"	 // Unreal Tournament
+				|| prod_id == "6107140"  // Dorimaga GD Vol.1
+				|| prod_id == "T41202M"	 // Boku no tennis jinsei
+				|| prod_id == "T9503M"	 // Eisei Meijin III
+				|| prod_id == "T41201M"	 // Jet Coaster Dream
+				|| prod_id == "T40902M"	 // Jet Coaster Dream 2
+				|| prod_id == "T20105M"	 // Kanon
+				|| prod_id == "T19702M"	 // Memories Off Complete
+				|| prod_id == "T17001M"	 // Pen Pen Tri Iceron (JP)
+				|| prod_id == "T1301M"	 // Revive - Sosei
+				|| prod_id == "T15003M"	 // Seitai Heiki Expendable
+				|| prod_id == "T38805M"	 // Sengoku Turb FID
+				|| prod_id == "T20104M"	 // Sentimental Graffiti 2
+				|| prod_id == "T16601M"	 // Shin Honkaku Hanafuda
+				|| prod_id == "T1236M"	 // Super Street Fighter IIX For Matching Service
+				|| prod_id == "T36501M"	 // Vigilante 8 (JP)
+				|| prod_id == "T5301M"	 // World Neverland Plus - Olerud Kingdom Story
+				|| prod_id == "HDR-0198")) // World Series Baseball 2K2 (JP)
 		{
 			NOTICE_LOG(BOOT, "Game doesn't support RGB. Using TV Composite instead");
 			config::Cable.override(3);
@@ -290,8 +333,7 @@ static void loadSpecialSettings()
 		}
 		else if (prod_id == "T17708N"	// Stupid Invaders (US)
 			|| prod_id == "T17711D"		// Stupid Invaders (EU)
-			|| prod_id == "T46509M"		// Suika (JP)
-			|| prod_id == "T36901M")	// Cool Boarders Burrrn (JP)
+			|| prod_id == "T46509M")	// Suika (JP)
 		{
 			NOTICE_LOG(BOOT, "Forcing HLE BIOS");
 			config::UseReios.override(true);
@@ -332,12 +374,11 @@ static void loadSpecialSettings()
 			NOTICE_LOG(BOOT, "Forcing English Language");
 			config::Language.override(1);
 		}
-		if (prod_id == "T-9701N"			// Mortal Kombat (US)
-				|| prod_id == "T9701D")		// Mortal Kombat (EU)
-		{
-			NOTICE_LOG(BOOT, "Disabling Native Depth Interpolation");
-			config::NativeDepthInterpolation.override(false);
-		}
+		// The copy protection of these games relies on TLB misses raised by store queue writes.
+		settings.content.fullMmu = prod_id == "T65181N"		// Ghost Blade, Pier Solar and the Great Architects
+				|| prod_id == "GANRYU";
+		if (settings.content.fullMmu)
+			NOTICE_LOG(BOOT, "Enabling full MMU");
 		// Per-pixel transparent layers
 		int layers = 0;
 		if (prod_id == "MK-51011"			// Time Stalkers (US)
@@ -405,6 +446,9 @@ static void loadSpecialSettings()
 				|| prod_id == "MK-5118450")	// Shenmue II (EU)
 				&& !memcmp(ip_meta.disk_num, "4/4  ", 5))
 			config::WidescreenGameHacks.override(false);
+		if (prod_id == "T-8113N"			// Ducati World (US)
+				|| prod_id == "T-8121D-50")	// Ducati World (EU)
+			config::VSync.override(false);
 	}
 	else if (settings.platform.isArcade())
 	{
@@ -439,28 +483,22 @@ static void loadSpecialSettings()
 		if (prod_id == "SEGA STRIKE FIGHTER IN JPN-SLAVE")
 			// slave 1 left channel is connected to a bass shaker, which produces an annoying buzzing sound on regular speakers
 			settings.aica.muteAudio = true;
+		if (settings.platform.isNaomi2())
+			// Disable per-triangle sorting with Naomi 2 because of performance
+			config::PerStripSorting.override(true);
 	}
 }
 
-void Emulator::dc_reset(bool hard)
+void Emulator::softReset()
 {
-	if (hard)
-	{
-		NetworkHandshake::term();
-		memwatch::unprotect();
-		memwatch::reset();
-	}
-	sh4_sched_reset(hard);
-	pvr::reset(hard);
-	aica::reset(hard);
-	getSh4Executor()->Reset(true);
-	mem_Reset(hard);
+	pvr::reset();
+	aica::reset();
+	getSh4Executor()->Reset();
+	mem_Reset();
 }
 
 static void setPlatform(int platform)
 {
-	if (VRAM_SIZE != 0)
-		addrspace::unprotectVram(0, VRAM_SIZE);
 	elan::ERAM_SIZE = 0;
 	switch (platform)
 	{
@@ -508,23 +546,22 @@ static void setPlatform(int platform)
 	settings.platform.ram_mask = settings.platform.ram_size - 1;
 	settings.platform.vram_mask = settings.platform.vram_size - 1;
 	settings.platform.aram_mask = settings.platform.aram_size - 1;
-	addrspace::initMappings();
 }
 
-void Emulator::init()
+void Emulator::init(int platform)
 {
 	if (state != Uninitialized)
-	{
-		verify(state == Init);
 		return;
-	}
-	// Default platform
-	setPlatform(DC_PLATFORM_DREAMCAST);
 
+	addrspace::reserve();
+	setPlatform(platform);
+	addrspace::initMappings();
+	sh4_sched_init();
 	libGDR_init();
 	pvr::init();
 	aica::init();
 	mem_Init();
+	mem_map_default();
 	reios_init();
 
 	// the recompiler may start generating code at this point and needs a fully configured machine
@@ -573,7 +610,6 @@ int getGamePlatform(const std::string& filename)
 
 void Emulator::loadGame(const char *path, LoadProgress *progress)
 {
-	init();
 	try {
 		DEBUG_LOG(BOOT, "Loading game %s", path == nullptr ? "(nil)" : path);
 
@@ -597,13 +633,11 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 			settings.content.path.clear();
 			settings.content.fileName.clear();
 		}
-
-		setPlatform(getGamePlatform(settings.content.fileName));
-		mem_map_default();
-
 		config::Settings::instance().reset();
 		config::Settings::instance().load(false);
-		dc_reset(true);
+
+		init(getGamePlatform(settings.content.fileName));
+
 		memset(&settings.network.md5, 0, sizeof(settings.network.md5));
 
 		if (settings.platform.isConsole())
@@ -692,7 +726,7 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 			if (config::GGPOEnable)
 				dc_loadstate(-1);
 			else if (config::AutoLoadState && !naomiNetworkSupported() && !settings.naomi.multiboard)
-				dc_loadstate(config::SavestateSlot);
+				dc_loadstate(config::SavestateSlot, true);
 #endif
 		}
 
@@ -740,7 +774,7 @@ void Emulator::runInternal()
 				if (resetRequested)
 				{
 					nvmem::saveFiles();
-					dc_reset(false);
+					softReset();
 					if (!restartCpu())
 						resetRequested = false;
 				}
@@ -764,11 +798,9 @@ void Emulator::unloadGame()
 				&& !settings.naomi.multiboard && !config::GGPOEnable && !naomiNetworkSupported())
 			gui_saveState(false);
 #endif
-		try {
-			dc_reset(true);
-		} catch (const FlycastException& e) {
-			ERROR_LOG(COMMON, "%s", e.what());
-		}
+		NetworkHandshake::term();
+
+		EventManager::event(Event::Terminate);
 		// Flush the VMU files to disk
 		mcfg_DestroyDevices(true);
 		config::Settings::instance().reset();
@@ -777,13 +809,12 @@ void Emulator::unloadGame()
 		settings.platform.system = DC_PLATFORM_DREAMCAST;
 		custom_texture.terminate();
 		state = Init;
-		EventManager::event(Event::Terminate);
 	}
+	term();
 }
 
 void Emulator::term()
 {
-	unloadGame();
 	if (state == Init)
 	{
 		debugger::term();
@@ -806,10 +837,11 @@ void Emulator::term()
 		mem_Term();
 		libGDR_term();
 		ice::term();
+		sh4_sched_term();
+		addrspace::release();
 
-		state = Terminated;
+		state = Uninitialized;
 	}
-	addrspace::release();
 }
 
 void Emulator::stop()
@@ -862,6 +894,14 @@ void loadGameSpecificSettings()
 		settings.content.gameId = trim_trailing_ws(std::string(ip_meta.product_number, sizeof(ip_meta.product_number)));
 		// in case there is a null character followed by garbage, which happens
 		settings.content.gameId = settings.content.gameId.c_str();
+		// generic UID so use the ISO volume id instead
+		if (settings.content.gameId == "T0000"
+				|| (settings.content.gameId == "T0000M" && strncmp(ip_meta.software_name, "TNN MOTORSPORTS HARDCORE HEAT", 29) != 0))
+		{
+			std::string volumeId = getVolumeId();
+			if (volumeId != "CDROM" && volumeId != "ISO")
+				settings.content.gameId = volumeId;
+		}
 
 		if (settings.content.gameId.empty())
 			return;
@@ -871,7 +911,6 @@ void loadGameSpecificSettings()
 	loadSpecialSettings();
 
 	config::Settings::instance().setGameId(settings.content.gameId);
-	custom_texture.init();
 
 	// Reload per-game settings
 	config::Settings::instance().load(true);
@@ -903,15 +942,12 @@ void Emulator::stepRange(u32 from, u32 to)
 
 void Emulator::loadstate(Deserializer& deser)
 {
-	if (!custom_texture.preloaded())
-	{
-		custom_texture.terminate();
-		custom_texture.init();
-	}
+	if (config::customTexturePreloadMode() == config::CustomTexturePreloadMode::Off)
+		custom_texture.refresh();
 #if FEAT_AREC == DYNAREC_JIT
 	aica::arm::recompiler::flush();
 #endif
-	mmu_flush_table();
+	mmu::flushTable();
 #if FEAT_SHREC != DYNAREC_NONE
 	bm_Reset();
 #endif
@@ -920,7 +956,7 @@ void Emulator::loadstate(Deserializer& deser)
 
 	dc_deserialize(deser);
 
-	mmu_set_state();
+	mmu::setState();
 	getSh4Executor()->ResetCache();
 	EventManager::event(Event::LoadState);
 }
@@ -1120,7 +1156,6 @@ void Emulator::diskChange()
 {
 	config::Settings::instance().reset();
 	config::Settings::instance().load(false);
-	custom_texture.terminate();
 	if (!settings.content.path.empty())
 	{
 		hostfs::FileInfo info = hostfs::storage().getFileInfo(settings.content.path);

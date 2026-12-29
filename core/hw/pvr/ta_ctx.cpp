@@ -39,7 +39,7 @@ void SetCurrentTARC(u32 addr)
 		
 		//clear context
 		ta_ctx=0;
-		ta_tad.Reset(0);
+		ta_tad.Reset(nullptr);
 	}
 }
 
@@ -191,7 +191,15 @@ TA_context *tactx_Pop(u32 addr)
 	return nullptr;
 }
 
-void tactx_Term()
+void tactx_init()
+{
+	RenderCount = 0;
+	ta_ctx = nullptr;
+	ta_tad.Reset(nullptr);
+	rqueue = nullptr;
+}
+
+void tactx_term()
 {
 	if (ta_ctx != nullptr)
 		SetCurrentTARC(TACTX_NONE);
@@ -245,12 +253,6 @@ static void deserializeContext(Deserializer& deser, TA_context **pctx)
 	tad_context& tad = (*pctx)->tad;
 	deser.deserialize(tad.thd_root, size);
 	tad.thd_data = tad.thd_root + size;
-	if (deser.version() < Deserializer::V26)
-	{
-		u32 render_pass_count;
-		deser >> render_pass_count;
-		deser.skip(sizeof(u32) * render_pass_count);
-	}
 }
 
 void SerializeTAContext(Serializer& ser)
@@ -270,30 +272,18 @@ void DeserializeTAContext(Deserializer& deser)
 {
 	if (::ta_ctx != nullptr)
 		SetCurrentTARC(TACTX_NONE);
-	if (deser.version() >= Deserializer::V25)
+	u32 listSize;
+	deser >> listSize;
+	for (const auto& ctx : ctx_list)
+		tactx_Recycle(ctx);
+	ctx_list.clear();
+	for (u32 i = 0; i < listSize; i++)
 	{
-		u32 listSize;
-		deser >> listSize;
-		for (const auto& ctx : ctx_list)
-			tactx_Recycle(ctx);
-		ctx_list.clear();
-		for (u32 i = 0; i < listSize; i++)
-		{
-			TA_context *ctx;
-			deserializeContext(deser, &ctx);
-		}
-		int curCtx;
-		deser >> curCtx;
-		if (curCtx >= 0 && curCtx < (int)ctx_list.size())
-			SetCurrentTARC(ctx_list[curCtx]->Address);
+		TA_context *ctx;
+		deserializeContext(deser, &ctx);
 	}
-	else
-	{
-		TA_context *ta_cur_ctx;
-		deserializeContext(deser, &ta_cur_ctx);
-		if (ta_cur_ctx != nullptr)
-			SetCurrentTARC(ta_cur_ctx->Address);
-		if (deser.version() >= Deserializer::V20)
-			deserializeContext(deser, &ta_cur_ctx);
-	}
+	int curCtx;
+	deser >> curCtx;
+	if (curCtx >= 0 && curCtx < (int)ctx_list.size())
+		SetCurrentTARC(ctx_list[curCtx]->Address);
 }

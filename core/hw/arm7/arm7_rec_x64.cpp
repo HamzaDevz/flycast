@@ -28,6 +28,7 @@ using namespace Xbyak::util;
 #include "arm7_rec.h"
 #include "oslib/unwind_info.h"
 #include "oslib/virtmem.h"
+#include "stdclass.h"
 
 namespace aica::arm
 {
@@ -45,11 +46,11 @@ static UnwindInfo unwinder;
 class Arm7Compiler;
 
 #ifdef _WIN32
-static const std::array<Xbyak::Reg32, 8> alloc_regs {
+static constexpr std::array<Xbyak::Reg32, 8> alloc_regs {
 		ebx, ebp, edi, esi, r12d, r13d, r14d, r15d
 };
 #else
-static const std::array<Xbyak::Reg32, 6> alloc_regs {
+static constexpr std::array<Xbyak::Reg32, 6> alloc_regs {
 		ebx, ebp, r12d, r13d, r14d, r15d
 };
 #endif
@@ -555,21 +556,17 @@ class Arm7Compiler : public Xbyak::CodeGenerator
 			}
 			break;
 		case ArmOp::RSB:
-			if (arg1 == rd)
-				sub(rd, arg0);
+			// rd = op2 - rn, as a real subtraction: ARM's carry is "no borrow",
+			// which -rn + op2 gets wrong (rsbs rd, rn, #1 with rn = 0 must set C).
+			if (arg1.isNone())
+				mov(eax, op.arg[1].getImmediate());
 			else
-			{
-				if (rd != arg0)
-					mov(rd, arg0);
-				neg(rd);
-				if (arg1.isNone())
-					add(rd, op.arg[1].getImmediate());
-				else
-					add(rd, arg1);
-			}
+				mov(eax, arg1);
+			sub(eax, arg0);
+			mov(rd, eax);
 			if (set_flags)
 			{
-				setb(r10b);
+				setnb(r10b);
 				set_carry_bit = true;
 			}
 			break;
@@ -996,19 +993,27 @@ void X64ArmRegAlloc::StoreReg(int host_reg, Arm7Reg armreg)
 	assembler.mov(dword[rip + &arm_Reg[(u32)armreg].I], getReg32(host_reg));
 }
 
-void arm7backend_compile(const std::vector<ArmOp>& block_ops, u32 cycles)
+namespace backend
+{
+
+void compile(const std::vector<ArmOp>& block_ops, u32 cycles)
 {
 	void* protStart = recompiler::currentCode();
 	size_t protSize = recompiler::spaceLeft();
 	virtmem::jit_set_exec(protStart, protSize, false);
 
 	Arm7Compiler assembler;
-	assembler.compile(block_ops, cycles);
-
+	try {
+		assembler.compile(block_ops, cycles);
+	} catch (const Xbyak::Error& e) {
+		virtmem::jit_set_exec(protStart, protSize, true);
+		ERROR_LOG(AICA_ARM, "Xbyak error: %s", e.what());
+		throw FlycastException(strprintf("ARM recompilation error: %s", e.what()));
+	}
 	virtmem::jit_set_exec(protStart, protSize, true);
 }
 
-void arm7backend_flush()
+void flush()
 {
 	void* protStart = recompiler::currentCode();
 	size_t protSize = recompiler::spaceLeft();
@@ -1016,10 +1021,21 @@ void arm7backend_flush()
 	unwinder.clear();
 
 	Arm7Compiler assembler;
-	assembler.generateMainLoop();
-
+	try {
+		assembler.generateMainLoop();
+	} catch (const Xbyak::Error& e) {
+		virtmem::jit_set_exec(protStart, protSize, true);
+		ERROR_LOG(AICA_ARM, "Xbyak error: %s", e.what());
+		throw FlycastException(strprintf("ARM recompilation error: %s", e.what()));
+	}
 	virtmem::jit_set_exec(protStart, protSize, true);
 }
 
+void term()
+{
+	unwinder.clear();
+}
+
+} // namespace backend
 } // namespace aica::arm
 #endif // X64 && DYNAREC_JIT

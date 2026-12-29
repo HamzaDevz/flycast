@@ -16,6 +16,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.INTERNET" />
+	<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 	<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
 
@@ -116,16 +117,6 @@
 					android:pathPattern=".*\\.cue"
 					android:scheme="file" />
 
-				<data
-					android:host="*"
-					android:mimeType="*/*"
-					android:pathPattern=".*\\.LST"
-					android:scheme="file" />
-				<data
-					android:host="*"
-					android:mimeType="*/*"
-					android:pathPattern=".*\\.lst"
-					android:scheme="file" />
 				<data
 					android:host="*"
 					android:mimeType="*/*"

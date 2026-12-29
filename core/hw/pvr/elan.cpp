@@ -514,26 +514,13 @@ struct State
 	void deserialize(Deserializer& deser)
 	{
 		projMatrixIdx = -1;
-		if (deser.version() < Deserializer::V24)
-		{
-			reset();
-			resetProjectionMatrix();
-			return;
-		}
 		ta_parse_reset();
 		u32 listType;
 		deser >> listType;
 		ta_set_list_type(listType);
 		deser >> gmp;
 		deser >> instance;
-		if (deser.version() < Deserializer::V40)
-		{
-			deser.skip<u32>();	// projMatrix address
-			resetProjectionMatrix();
-		}
-		else {
-			deser >> projMatrix;
-		}
+		deser >> projMatrix;
 		u32 tileclip;
 		deser >> tileclip;
 		ta_set_tileclip(tileclip);
@@ -1506,7 +1493,7 @@ static void executeCommand(u8 *data, int size)
 						{
 							state.setLightModel(data);
 						}
-						else //if ((instance->id2 & 0x40000000) || (instance->id1 & 0xffffff00)) // FIXME what are these lights without id2|0x40000000? vf4
+						else
 						{
 							if (instance->pcw.parallelLight)
 							{
@@ -1542,7 +1529,7 @@ static void executeCommand(u8 *data, int size)
 						modelTSP = model->tsp;
 						DEBUG_LOG(PVR, "Model offset %x size %x pcw %08x tsp %08x", model->offset, model->size, model->pcw.full, model->tsp.full);
 					}
-					executeCommand<Active>(&RAM[model->offset & 0x1ffffff8], model->size);
+					executeCommand<Active>(&RAM[model->offset & (ELAN_RAM_MASK & ~7)], model->size);
 					cullingReversed = false;
 					openModifierVolume = false;
 					shadowedVolume = false;
@@ -1629,7 +1616,7 @@ static void executeCommand(u8 *data, int size)
 					else
 					{
 						DEBUG_LOG(PVR, "Link to %8x (%x)", link->offset, link->size);
-						executeCommand<Active>(&RAM[link->offset & ELAN_RAM_MASK], link->size);
+						executeCommand<Active>(&RAM[link->offset & (ELAN_RAM_MASK & ~7)], link->size);
 					}
 					size -= sizeof(Link);
 				}
@@ -1774,35 +1761,33 @@ int schedCallback(int tag, int cycles, int lag, void *arg)
 {
 	// DMA done
 	reg74 |= 1;
+	// Needed by initdo (avoids texture corruption on start screen)
+	// but doesn't seem to be used by other game.
+	asic_RaiseInterruptBothCLX(holly_YUV_DMA);
 	return 0;
 }
 
 void init()
 {
+	if (!settings.platform.isNaomi2())
+		return;
 	if (schedId == -1)
 		schedId = sh4_sched_register(0, schedCallback);
-}
-
-void reset(bool hard)
-{
-	if (hard)
-	{
-		memset(RAM, 0, ERAM_SIZE);
-		state.reset();
-		state.resetProjectionMatrix();
-	}
+	memset(RAM, 0, ERAM_SIZE);
+	state.reset();
+	state.resetProjectionMatrix();
 }
 
 void term()
 {
-	if (schedId != -1) {
-		sh4_sched_unregister(schedId);
-		schedId = -1;
-	}
+	sh4_sched_unregister(schedId);
+	schedId = -1;
 }
 
 void vmem_init()
 {
+	if (!settings.platform.isNaomi2())
+		return;
 	elanRegHandler = addrspace::registerHandler(nullptr, nullptr, read_elanreg, nullptr, nullptr, write_elanreg);
 	elanCmdHandler = addrspace::registerHandler(nullptr, nullptr, nullptr, nullptr, nullptr, write_elancmd);
 	elanRamHandler = addrspaceRegisterHandlerTemplate(read_elanram, write_elanram);

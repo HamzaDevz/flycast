@@ -72,6 +72,7 @@
 #include "oslib/i18n.h"
 #include "input/dreampotato.h"
 #include "storage.h"
+#include "av_timing.h"
 
 // SMB support does not work when the path contains a back-slash, so just stick to using the portable forward-slash instead.
 constexpr char slash = '/';
@@ -179,14 +180,12 @@ unsigned per_content_vmus = 0;
 static bool first_run = true;
 static bool rotate_screen;
 static bool rotate_game;
-static bool is_pal;
 static int framebufferWidth;
 static int framebufferHeight;
 static int maxFramebufferWidth;
 static int maxFramebufferHeight;
 static float framebufferAspectRatio = 4.f / 3.f;
-static double fps_current;
-static double fps_spg;
+static libretro::AvTimingState avTiming;
 
 float libretro_expected_audio_samples_per_run;
 unsigned libretro_vsync_swap_interval = 1;
@@ -236,8 +235,6 @@ static bool disc_tray_open = false;
 static void retro_keyboard_event(bool down, unsigned keycode, uint32_t character, uint16_t key_modifiers);
 static bool set_variable_visibility(void);
 
-static bool double_is_equal(double a, double b) { return fabs(a - b) < 1e-5; }
-
 /* LED interface */
 extern GD_StatusT get_gd_status(void);
 static retro_set_led_state_t led_state_cb = NULL;
@@ -267,6 +264,23 @@ static void retro_led_interface(void)
 unsigned coin_inserted = 0;
 unsigned coin_limit    = 0;
 static bool select_pressed[4] = {false};
+
+static void reset_av_state()
+{
+	first_run = true;
+	rotate_screen = false;
+	rotate_game = false;
+	framebufferWidth = 0;
+	framebufferHeight = 0;
+	maxFramebufferWidth = 0;
+	maxFramebufferHeight = 0;
+	framebufferAspectRatio = 4.f / 3.f;
+	avTiming.reset();
+	libretro_expected_audio_samples_per_run = 0.f;
+	libretro_vsync_swap_interval = 1;
+	coin_inserted = 0;
+	memset(select_pressed, 0, sizeof(select_pressed));
+}
 
 void retro_set_video_refresh(retro_video_refresh_t cb)
 {
@@ -364,11 +378,9 @@ void retro_set_environment(retro_environment_t cb)
 // Now comes the interesting stuff
 void retro_init()
 {
-	first_run = true;
+	reset_av_state();
 	memset(device_type, -1, sizeof(device_type));
 	
-	static bool emuInited;
-
 	// Logging
 	struct retro_log_callback log;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log))
@@ -403,9 +415,6 @@ void retro_init()
         set_user_data_dir(std::string(data_dir) + "/");
 #endif
 
-	if (!addrspace::reserve())
-		ERROR_LOG(VMEM, "Cannot reserve memory space");
-
 #if defined(__linux__) || defined(__FreeBSD__)
 	// SDL evdev keyboard driver installs a SIGSEGV signal handler by default, which replaces flycast's one.
 	// Make sure to avoid this if SDL is initialized after the core (which happens).
@@ -414,20 +423,12 @@ void retro_init()
 	os_InstallFaultHandler();
 	MapleConfigMap::UpdateVibration = updateVibration;
 	i18n::init();
-
-#if defined(__APPLE__) || (defined(__GNUC__) && defined(__linux__) && !defined(__ANDROID__))
-	if (!emuInited)
-#else
-	(void)emuInited;
-#endif
-		emu.init();
-	emuInited = true;
 }
 
 void retro_deinit()
 {
 	INFO_LOG(COMMON, "retro_deinit");
-	first_run = true;
+	reset_av_state();
 	memset(device_type, -1, sizeof(device_type));
 
 	//When auto-save states are enabled this is needed to prevent the core from shutting down before
@@ -436,12 +437,7 @@ void retro_deinit()
 		std::lock_guard<std::mutex> lock(mtx_serialization);
 	}
 	os_UninstallFaultHandler();
-	
-#if defined(__APPLE__) || (defined(__GNUC__) && defined(__linux__) && !defined(__ANDROID__))
-	addrspace::release();
-#else
-	emu.term();
-#endif
+
 	libretro_supports_bitmasks = false;
 	led_state_cb = NULL;
 	memset(retro_led_state, 0, sizeof(retro_led_state));
@@ -748,33 +744,29 @@ static void setGameGeometry(retro_game_geometry& geometry)
 bool setAVInfo(retro_system_av_info& avinfo)
 {
 	double sample_rate = 44100.0;
-	double fps = (fps_spg) ? fps_spg : SPG_CONTROL.isPAL() ? 50.0 : 59.945300;
+	double fps = 0.0;
+	double baseFps = 0.0;
+	bool changed = avTiming.applyTiming(libretro_vsync_swap_interval, fps, baseFps);
 
 	setGameGeometry(avinfo.geometry);
 	avinfo.timing.sample_rate = sample_rate;
-	avinfo.timing.fps = fps / (double)libretro_vsync_swap_interval;
+	avinfo.timing.fps = fps;
 
-	libretro_expected_audio_samples_per_run = sample_rate / fps;
+	libretro_expected_audio_samples_per_run = sample_rate / baseFps;
 
-	// Avoid video reinit with same timings
-	if (double_is_equal(avinfo.timing.fps, fps_current))
-		return false;
-
-	fps_current = avinfo.timing.fps;
-	return true;
+	return changed;
 }
 
-void retro_setfps(double fps)
+void retro_setfps(double fps, bool isPal)
 {
-	if (fps > 0 && fps < 100)
-		fps_spg = fps;
+	avTiming.setSpgTiming(fps, isPal);
 }
 
 static bool retro_refresh_av_info()
 {
 	retro_system_av_info avinfo;
 
-	if (first_run || game_data.empty())
+	if (first_run)
 		return false;
 
 	if (setAVInfo(avinfo))
@@ -877,8 +869,9 @@ static void update_variables(bool first_startup)
 		char str[100];
 		snprintf(str, sizeof(str), "%s", var.value);
 
-		char *pch = strtok(str, "x");
-		pch = strtok(NULL, "x");
+		char *saveptr;
+		char *pch = strtok_r(str, "x", &saveptr);
+		pch = strtok_r(NULL, "x", &saveptr);
 		if (pch != nullptr)
 			config::RenderResolution = strtoul(pch, NULL, 0);
 
@@ -1268,6 +1261,26 @@ void retro_run()
 	if (devices_need_refresh)
 		refresh_devices(false);
 
+	if (custom_texture.needsRefresh())
+	{
+		custom_texture.refresh();
+	}
+	else if (!custom_texture.isInitialized())
+		custom_texture.init();
+	const bool customTexturePreloading = custom_texture.isPreloading();
+	if (customTexturePreloading)
+	{
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+		if (isOpenGL(config::RendererType))
+			glsm_ctl(GLSM_CTL_STATE_BIND, nullptr);
+#endif
+		rend_process_custom_texture_preloads();
+#if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+		if (isOpenGL(config::RendererType))
+			glsm_ctl(GLSM_CTL_STATE_UNBIND, nullptr);
+#endif
+	}
+
 	if (custom_texture.isPreloading())
 	{
 		int texLoaded, texTotal;
@@ -1333,16 +1346,9 @@ void retro_run()
 	if (led_state_cb)
 		retro_led_interface();
 
-	// Unless VGA cable is selected, We need to update
-	// the refresh rate for PAL games with a 60Hz mode
-	bool pal_check = SPG_CONTROL.isPAL();
-	if (is_pal != pal_check)
-	{
-		retro_system_av_info avinfo;
-		is_pal = pal_check;
-		setAVInfo(avinfo);
-		environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
-	}
+	// Update AV info when the emulated SPG refresh rate or PAL mode changes
+	if (avTiming.shouldRefreshOnFrame(libretro_vsync_swap_interval, first_run, is_dupe))
+		retro_refresh_av_info();
 
 	video_cb(is_dupe ? 0 : RETRO_HW_FRAME_BUFFER_VALID, framebufferWidth, framebufferHeight, 0);
 
@@ -1385,9 +1391,12 @@ void retro_reset()
 	environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geometry);
 	blankVmus();
 	retro_audio_flush_buffer();
+	avTiming.resetForSoftReset();
+	libretro_vsync_swap_interval = 1;
 	coin_inserted = 0;
+	memset(select_pressed, 0, sizeof(select_pressed));
 
-	emu.start();
+	first_run = true;
 }
 
 #if defined(HAVE_OIT) || defined(HAVE_VULKAN) || defined(HAVE_D3D11)
@@ -1683,8 +1692,8 @@ static const char *get_button_name(unsigned device, unsigned id, const char *def
 	uint32_t mask = map_gamepad_button(device, id);
 	if (mask == 0)
 		return NULL;
-	for (int i = 0; NaomiGameInputs->buttons[i].source != 0; i++)
-		if (NaomiGameInputs->buttons[i].source == mask)
+	for (size_t i = 0; i < std::size(NaomiGameInputs->buttons) && NaomiGameInputs->buttons[i].source != 0; i++)
+		if (NaomiGameInputs->buttons[i].source == mask && NaomiGameInputs->buttons[i].target != 0xffffffff)
 		{
 			if (NaomiGameInputs->buttons[i].name[0] != '\0')
 				return NaomiGameInputs->buttons[i].name;
@@ -2103,7 +2112,13 @@ static bool set_opengl_hw_render(u32 preferred)
 	if (config::RendererType == RenderType::OpenGL_OIT || config::RendererType == RenderType::DirectX11_OIT || config::RendererType == RenderType::Vulkan_OIT)
 	{
 		config::RendererType = RenderType::OpenGL_OIT;
-#ifndef HAVE_OPENGLES
+#ifdef HAVE_OPENGLES
+		// The PPLL renderer only needs GLES 3.1. Request it explicitly instead
+		// of relying on the frontend to return a newer context for OPENGLES3.
+		params.context_type = RETRO_HW_CONTEXT_OPENGLES_VERSION;
+		params.major = 3;
+		params.minor = 1;
+#else
 		params.context_type = (retro_hw_context_type)preferred;
 		if (preferred == RETRO_HW_CONTEXT_OPENGL)
 		{
@@ -2125,7 +2140,10 @@ static bool set_opengl_hw_render(u32 preferred)
 	else
 #endif
 	{
-#ifndef HAVE_OPENGLES
+#ifdef HAVE_OPENGLES
+		params.context_type = preferred == RETRO_HW_CONTEXT_OPENGLES_VERSION
+				? RETRO_HW_CONTEXT_OPENGLES3 : (retro_hw_context_type)preferred;
+#else
 		params.context_type          = (retro_hw_context_type)preferred;
 		params.major                 = 3;
 		params.minor                 = preferred == RETRO_HW_CONTEXT_OPENGL_CORE ? 2 : 0;
@@ -2136,7 +2154,12 @@ static bool set_opengl_hw_render(u32 preferred)
 	if (glsm_ctl(GLSM_CTL_STATE_CONTEXT_INIT, &params))
 		return true;
 
-#if defined(HAVE_GL3)
+#if defined(HAVE_OPENGLES)
+	params.context_type       = preferred == RETRO_HW_CONTEXT_OPENGLES_VERSION
+			? RETRO_HW_CONTEXT_OPENGLES3 : (retro_hw_context_type)preferred;
+	params.major              = 0;
+	params.minor              = 0;
+#elif defined(HAVE_GL3)
 	params.context_type       = (retro_hw_context_type)preferred;
 	params.major              = 3;
 	params.minor              = 0;
@@ -2214,6 +2237,7 @@ static bool set_dx11_hw_render()
 // Loading/unloading games
 bool retro_load_game(const struct retro_game_info *game)
 {
+	reset_av_state();
 #if defined(IOS)
 	bool can_jit;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && !can_jit) {
@@ -2274,21 +2298,19 @@ bool retro_load_game(const struct retro_game_info *game)
 	char *ext = strrchr(g_base_name, '.');
 
 	{
-		/* Check for extension .lst, .bin, .dat or .zip. If found, we will set the system type
+		/* Check for extension .bin, .dat or .zip. If found, we will set the system type
 		 * automatically to Naomi or AtomisWave. */
 		if (ext)
 		{
 			log_cb(RETRO_LOG_INFO, "File extension is: %s\n", ext);
-			if (!strcmp(".lst", ext)
-					|| !strcmp(".bin", ext) || !strcmp(".BIN", ext)
+			if (!strcmp(".bin", ext) || !strcmp(".BIN", ext)
 					|| !strcmp(".dat", ext) || !strcmp(".DAT", ext)
 					|| !strcmp(".zip", ext) || !strcmp(".ZIP", ext)
 					|| !strcmp(".7z", ext) || !strcmp(".7Z", ext))
 			{
 				settings.platform.system = naomi_cart_GetPlatform(game->path);
 				// Users should use the superior format instead, let's warn them
-				if (!strcmp(".lst", ext)
-						|| !strcmp(".bin", ext) || !strcmp(".BIN", ext)
+				if (!strcmp(".bin", ext) || !strcmp(".BIN", ext)
 						|| !strcmp(".dat", ext) || !strcmp(".DAT", ext))
 				{
 					struct retro_message msg;
@@ -2452,6 +2474,7 @@ void retro_unload_game()
 	disk_paths.clear();
 	disk_labels.clear();
 	blankVmus();
+	reset_av_state();
 }
 
 
@@ -2565,7 +2588,7 @@ void retro_get_system_info(struct retro_system_info *info)
 #define GIT_VERSION "undefined"
 #endif
    info->library_version = GIT_VERSION;
-   info->valid_extensions = "chd|cdi|elf|cue|gdi|lst|bin|dat|zip|7z|m3u";
+   info->valid_extensions = "chd|cdi|elf|cue|gdi|bin|dat|zip|7z|m3u";
    info->need_fullpath = true;
    info->block_extract = true;
 }
@@ -3704,12 +3727,14 @@ static bool retro_set_eject_state(bool ejected)
 	if (ejected)
 	{
 		emu.openGdrom();
+		custom_texture.init();
 		return true;
 	}
 	else
 	{
 		try {
 			emu.insertGdrom(disk_paths[disk_index]);
+			custom_texture.init();
 			return true;
 		} catch (const FlycastException& e) {
 			ERROR_LOG(GDROM, "%s", e.what());
@@ -3736,6 +3761,7 @@ static bool retro_set_image_index(unsigned index)
 		{
 			// No disk in drive
 			emu.insertGdrom("");
+			custom_texture.init();
 			return true;
 		}
 
@@ -3743,6 +3769,7 @@ static bool retro_set_image_index(unsigned index)
 			return true;
 
 		emu.insertGdrom(disk_paths[index]);
+		custom_texture.init();
 		return true;
 	} catch (const FlycastException& e) {
 		ERROR_LOG(GDROM, "%s", e.what());

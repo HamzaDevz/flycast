@@ -84,7 +84,9 @@ inline static void JITWriteProtect(bool enabled) {
 
 #include "log/Log.h"
 
-#ifndef _MSC_VER
+#ifdef _MSC_VER
+#define strtok_r strtok_s
+#else
 #define stricmp strcasecmp
 #endif
 
@@ -102,6 +104,8 @@ enum class RenderType {
 	DirectX9 = 1,
 	DirectX11 = 2,
 	DirectX11_OIT = 6,
+	Metal = 7,
+	Metal_OIT = 8,
 };
 
 static inline bool isOpenGL(RenderType renderType)  {
@@ -112,6 +116,9 @@ static inline bool isVulkan(RenderType renderType) {
 }
 static inline bool isDirectX(RenderType renderType) {
 	return renderType == RenderType::DirectX9 || renderType == RenderType::DirectX11 || renderType == RenderType::DirectX11_OIT;
+}
+static inline bool isMetal(RenderType renderType) {
+	return renderType == RenderType::Metal || renderType == RenderType::Metal_OIT;
 }
 
 enum class KeyboardLayout {
@@ -175,6 +182,9 @@ struct settings_t
 		std::string gameId;
 		std::string fileName;
 		std::string title;
+		bool windowsCE;
+		// Enable the full MMU as soon as the game enables address translation
+		bool fullMmu;
 
 		void reset()
 		{
@@ -182,6 +192,8 @@ struct settings_t
 			gameId.clear();
 			fileName.clear();
 			title.clear();
+			windowsCE = false;
+			fullMmu = false;
 		}
 	} content;
 
@@ -270,6 +282,10 @@ constexpr size_t operator""_GB(unsigned long long  x)
 constexpr u32 RAM_SIZE_MAX = 32_MB;
 constexpr u32 VRAM_SIZE_MAX = 16_MB;
 constexpr u32 ARAM_SIZE_MAX = 8_MB;
+
+static_assert((RAM_SIZE_MAX & (RAM_SIZE_MAX - 1)) == 0, "RAM_SIZE_MAX must be a power of 2");
+static_assert((VRAM_SIZE_MAX & (VRAM_SIZE_MAX - 1)) == 0, "VRAM_SIZE_MAX must be a power of 2");
+static_assert((ARAM_SIZE_MAX & (ARAM_SIZE_MAX - 1)) == 0, "ARAM_SIZE_MAX must be a power of 2");
 
 constexpr unsigned operator""_sh4ms(unsigned long long t) {
 	return SH4_MAIN_CLOCK / 1'000 * t;

@@ -423,6 +423,9 @@ protected:
 	}
 };
 
+// EntryPoints has one entry per 32-bit word of sound RAM: the dispatchers index it with this many bits of pc >> 2
+constexpr u32 EntryPointBits = [] { u32 n = 0; while ((1u << n) < ARAM_SIZE_MAX / 4) n++; return n; }();
+
 namespace recompiler {
 
 void init();
@@ -460,8 +463,12 @@ static inline void *execToWrite(void * addr) {
 
 } // namespace recompiler
 
-void arm7backend_compile(const std::vector<ArmOp>& block_ops, u32 cycles);
-void arm7backend_flush();
+namespace backend
+{
+void compile(const std::vector<ArmOp>& block_ops, u32 cycles);
+void flush();
+void term();
+}
 
 extern void (*arm_compilecode)();
 using arm_mainloop_t = void (*)(reg_pair *arm_regs, void (*entrypoints[])());

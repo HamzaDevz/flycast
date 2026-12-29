@@ -34,7 +34,7 @@ public:
 #ifdef VK_DEBUG
 class CommandBufferDebugScope {
 private:
-	const vk::CommandBuffer commandBuffer;
+	vk::CommandBuffer commandBuffer;
 
 public:
 	CommandBufferDebugScope(
@@ -56,9 +56,16 @@ public:
 		commandBuffer.insertDebugUtilsLabelEXT(label);
 	}
 
+	void end()
+	{
+		if (commandBuffer != nullptr)
+			commandBuffer.endDebugUtilsLabelEXT();
+		commandBuffer = nullptr;
+	}
+
 	~CommandBufferDebugScope()
 	{
-		commandBuffer.endDebugUtilsLabelEXT();
+		end();
 	}
 };
 #else
@@ -72,6 +79,10 @@ public:
 	}
 
 	void operator()(std::string_view scopeName, const float scopeColor[4]) const
+	{
+	}
+
+	void end()
 	{
 	}
 
@@ -156,6 +167,7 @@ public:
 	float GetMaxSamplerAnisotropy() const { return samplerAnisotropy ? maxSamplerAnisotropy : 1.f; }
 	bool SupportsDedicatedAllocation() const { return dedicatedAllocationSupported; }
 	bool SupportsBufferDeviceAddress() const { return bufferDeviceAddressSupported; }
+	bool supportsDynamicLocalRead() const { return dynamicLocalReadSupported; }
 	const VMAllocator& GetAllocator() const { return allocator; }
 	vk::DeviceSize GetMaxMemoryAllocationSize() const { return maxMemoryAllocationSize; }
 	u32 GetMaxStorageBufferRange() const { return maxStorageBufferRange; }
@@ -236,6 +248,7 @@ private:
 	bool dedicatedAllocationSupported = false;
 	bool provokingVertexSupported = false;
 	bool bufferDeviceAddressSupported = false;
+	bool dynamicLocalReadSupported = false;
 	u32 vendorID = 0;
 	int swapInterval = 1;
 	vk::UniqueDevice device;

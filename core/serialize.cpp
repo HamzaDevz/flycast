@@ -75,7 +75,8 @@ void dc_deserialize(Deserializer& deser)
 	sh4::deserialize(deser);
 
 	deser >> config::EmulateBBA.get();
-	bba_Reset(true);
+	bba_Term();
+	bba_Init();
 	if (config::EmulateBBA)
 		bba_Deserialize(deser);
 	ModemDeserialize(deser);
@@ -139,7 +140,7 @@ Deserializer::Deserializer(const void *data, size_t limit, bool rollback)
 			throw Exception("Can't find MEM section in RetroArch savestate");
 	}
 	deserialize(_version);
-	if (_version < V16)
+	if (_version < V42)
 		throw Exception("Unsupported version");
 	if (_version > Current)
 		throw Exception("Version too recent");
