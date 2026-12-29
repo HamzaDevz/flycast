@@ -64,6 +64,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
     private boolean hasKeyboard = false;
     private boolean selectHeld = false;
     private boolean startHeld = false;
+    private boolean exitRequested = false;
     private AndroidStorage storage;
     private SecondaryDisplayManager secondaryDisplayManager;
 
@@ -250,6 +251,9 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
             audioBackend.release();
         Emulator.setCurrentActivity(null);
         stopEmulator();
+        // Left with the pad: Android would keep the process and its memory. The state and the VMUs are written by now
+        if (exitRequested)
+            Process.killProcess(Process.myPid());
     }
 
     @Override
@@ -380,6 +384,11 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         return super.onGenericMotionEvent(event);
     }
 
+    private void exitFromPad() {
+        exitRequested = true;
+        finishAffinity();
+    }
+
     // A pad's Home button, or Select+Start held together, leaves the game back to the frontend
     // that launched it (ES-DE). Home quits on release so the release does not reach the frontend
     private boolean handleExitButtons(int keyCode, KeyEvent event) {
@@ -388,7 +397,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
             if (!down)
-                finishAffinity();
+                exitFromPad();
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BUTTON_SELECT)
@@ -398,7 +407,7 @@ public abstract class BaseGLActivity extends Activity implements ActivityCompat.
         else
             return false;
         if (down && selectHeld && startHeld) {
-            finishAffinity();
+            exitFromPad();
             return true;
         }
         return false;
