@@ -86,7 +86,8 @@ Option<bool> StretchToFill("rend.StretchToFill");
 Option<bool> Fog("rend.Fog", true);
 Option<bool> FloatVMUs("rend.FloatVMUs");
 #ifdef __ANDROID__
-Option<bool> VmuSecondaryScreen("rend.VmuSecondaryScreen", true);
+// Off on the Odin 3: its second display is the TV mirroring the game, which the VMU would replace
+Option<bool> VmuSecondaryScreen("rend.VmuSecondaryScreen", false);
 Option<int> VmuSecondaryScreenScaling("rend.VmuSecondaryScreenScaling", 0);
 #endif
 Option<bool> Rotate90("rend.Rotate90");
